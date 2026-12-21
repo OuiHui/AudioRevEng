@@ -1,0 +1,43 @@
+FROM nvidia/cuda:12.1.1-cudnn8-runtime-ubuntu22.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    QT_QPA_PLATFORM=offscreen
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3.11 \
+    python3.11-venv \
+    python3-pip \
+    ffmpeg \
+    libsndfile1 \
+    xvfb \
+    musescore3 \
+    git \
+    curl \
+    libgl1 \
+    libglib2.0-0 \
+    && ln -sf /usr/bin/python3.11 /usr/bin/python \
+    && ln -sf /usr/bin/musescore3 /usr/local/bin/mscore || true \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# Note: Install PyTorch CUDA wheels first; do NOT install TensorFlow (basic-pitch uses onnxruntime).
+COPY pyproject.toml ./
+RUN python -m pip install --upgrade pip setuptools wheel \
+    && python -m pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu121 \
+    && python -m pip install onnxruntime-gpu \
+    && python -m pip install ".[postgres,s3]" \
+    && python -m pip install audio-separator basic-pitch \
+    && python -m pip install "beat-this @ https://github.com/CPJKU/beat_this/archive/main.zip"
+
+COPY app ./app
+COPY pipeline ./pipeline
+COPY eval ./eval
+
+ENV TASK_BACKEND=celery \
+    ARTIFACTS_DIR=/data/artifacts
+
+CMD ["celery", "-A", "app.worker.celery_app", "worker", "--loglevel=info", "--concurrency=1"]

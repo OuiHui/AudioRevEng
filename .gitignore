@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Runtime artifacts & local DB
+backend/artifacts/
+backend/*.db
+backend/*.db-shm
+backend/*.db-wal
+
+# Node / Vite
+frontend/node_modules/
+frontend/dist/
+frontend/*.tsbuildinfo
+
+# Environment
+.env
+.env.local

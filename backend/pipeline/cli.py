@@ -1,0 +1,182 @@
+"""Standalone headless CLI runner for testing the Song-to-Notes pipeline."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import sys
+import time
+import uuid
+from pathlib import Path
+
+from .common import (
+    DEFAULT_MIN_DURATION_MS,
+    DEFAULT_MIN_VELOCITY,
+    DEFAULT_QUANTIZE_GRID,
+    DEFAULT_SPLIT_POINT_MIDI,
+    PITCHED_STEMS,
+    BeatGrid,
+    PipelineSettings,
+    RawEvents,
+)
+from .engrave_prep import prepare_score_and_sync_map
+from .export import export_midi, export_pdf
+from .quantize import quantize_events_to_parts, run_beat_tracking
+from .separate import run_separation
+from .transcribe import run_transcription
+
+
+def run_reprocess(
+    job_dir: str | Path,
+    settings: PipelineSettings,
+    title: str = "Song-to-Notes Transcription",
+    generate_pdf: bool = False,
+) -> dict[str, object]:
+    """Fast CPU-only re-run of Stages 3 (quantize) -> 4 (engrave_prep) -> 5 (MIDI)."""
+    t0 = time.perf_counter()
+    out_dir = Path(job_dir)
+    raw_events = RawEvents.load(out_dir / "raw_events.json")
+    beat_grid = BeatGrid.load(out_dir / "beat_grid.json")
+
+    quantized_parts = quantize_events_to_parts(
+        raw_events=raw_events,
+        beat_grid=beat_grid,
+        active_stems=settings.stems,
+        quantize_grid=settings.quantize_grid,
+        min_velocity=settings.min_velocity,
+        min_duration_ms=settings.min_duration_ms,
+    )
+    engrave_result = prepare_score_and_sync_map(
+        quantized_parts=quantized_parts,
+        beat_grid=beat_grid,
+        job_dir=out_dir,
+        split_point_midi=settings.split_point_midi,
+        title=title,
+    )
+    midi_path = export_midi(engrave_result.score, out_dir / "score.mid")
+
+    # Invalidate cached PDF whenever score parameters change.
+    pdf_path = out_dir / "score.pdf"
+    if pdf_path.exists():
+        pdf_path.unlink()
+    rendered_pdf: str | None = None
+    if generate_pdf:
+        rendered_pdf = str(export_pdf(engrave_result.musicxml_path, pdf_path))
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+    return {
+        "elapsed_ms": elapsed_ms,
+        "detected_bpm": engrave_result.bpm,
+        "detected_key": engrave_result.detected_key,
+        "time_signature": engrave_result.time_signature,
+        "total_measures": engrave_result.total_measures,
+        "musicxml": str(engrave_result.musicxml_path),
+        "sync_map": str(engrave_result.sync_map_path),
+        "midi": str(midi_path),
+        "pdf": rendered_pdf,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Song-to-Notes 5-stage headless transcription pipeline CLI"
+    )
+    parser.add_argument("--input", "-i", help="Input audio file (.wav, .mp3, .flac)")
+    parser.add_argument("--out", "-o", required=True, help="Output artifact directory")
+    parser.add_argument("--job-id", default=str(uuid.uuid4()), help="Job identifier")
+    parser.add_argument("--title", default=None, help="Score title metadata")
+    parser.add_argument(
+        "--stems",
+        default=",".join(PITCHED_STEMS),
+        help="Comma-separated pitched stems to transcribe (vocals,bass,other)",
+    )
+    parser.add_argument(
+        "--grid",
+        default=DEFAULT_QUANTIZE_GRID,
+        choices=["1/8", "1/16", "1/16_triplets"],
+        help="Quantization grid",
+    )
+    parser.add_argument("--min-velocity", type=float, default=DEFAULT_MIN_VELOCITY)
+    parser.add_argument("--min-duration-ms", type=float, default=DEFAULT_MIN_DURATION_MS)
+    parser.add_argument("--split-point-midi", type=int, default=DEFAULT_SPLIT_POINT_MIDI)
+    parser.add_argument("--chunk-duration", type=int, default=90)
+    parser.add_argument(
+        "--reprocess",
+        action="store_true",
+        help="Skip Stages 1-2 & beat tracking; regenerate from cached raw_events.json & beat_grid.json",
+    )
+    parser.add_argument(
+        "--pdf",
+        action="store_true",
+        help="Attempt headless MuseScore 4 PDF rendering",
+    )
+    parser.add_argument("--verbose", "-v", action="store_true")
+    args = parser.parse_args(argv)
+
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(levelname)s %(name)s: %(message)s",
+    )
+
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stems = [s.strip() for s in args.stems.split(",") if s.strip() in PITCHED_STEMS]
+    settings = PipelineSettings(
+        stems=stems or list(PITCHED_STEMS),
+        quantize_grid=args.grid,
+        min_velocity=args.min_velocity,
+        min_duration_ms=args.min_duration_ms,
+        split_point_midi=args.split_point_midi,
+        chunk_duration_sec=args.chunk_duration,
+    )
+
+    if args.reprocess:
+        title = args.title or out_dir.name
+        summary = run_reprocess(
+            job_dir=out_dir,
+            settings=settings,
+            title=title,
+            generate_pdf=args.pdf,
+        )
+        print(json.dumps(summary, indent=2))
+        return 0
+
+    if not args.input:
+        parser.error("--input is required unless --reprocess is set.")
+
+    input_path = Path(args.input)
+    title = args.title or input_path.stem.replace("_", " ").replace("-", " ").title()
+
+    sep = run_separation(
+        input_audio_path=input_path,
+        job_dir=out_dir,
+        chunk_duration_sec=settings.chunk_duration_sec,
+    )
+    run_transcription(
+        job_id=args.job_id,
+        stem_paths=sep.stem_paths,
+        job_dir=out_dir,
+        active_stems=settings.stems,
+        onset_threshold=settings.onset_threshold,
+        frame_threshold=settings.frame_threshold,
+        minimum_note_length_ms=settings.min_duration_ms,
+    )
+    run_beat_tracking(
+        full_mix_wav_path=sep.input_std_path,
+        job_dir=out_dir,
+        fallback_duration_sec=sep.duration_sec,
+    )
+    summary = run_reprocess(
+        job_dir=out_dir,
+        settings=settings,
+        title=title,
+        generate_pdf=args.pdf,
+    )
+    summary["duration_sec"] = round(sep.duration_sec, 3)
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
