@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import os
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
+
+os.environ.setdefault("NUMBA_CACHE_DIR", tempfile.gettempdir())
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 

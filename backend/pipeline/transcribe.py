@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import logging
+import os
+import tempfile
 from pathlib import Path
 from typing import Protocol
+
+# Prevent slow/stalled numba cache writes into read-only site-packages on Windows.
+os.environ.setdefault("NUMBA_CACHE_DIR", tempfile.gettempdir())
 
 from .common import PITCHED_STEMS, NoteEvent, RawEvents
 
