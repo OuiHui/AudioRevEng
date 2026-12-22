@@ -37,7 +37,8 @@ def export_pdf(
     if not mscore_bin:
         raise RuntimeError(
             "MuseScore 4 CLI ('mscore' / 'musescore4' / 'MuseScore4.exe') is not installed. "
-            "Install MuseScore 4 locally or use the Docker worker image to export PDFs."
+            "Install MuseScore 4 locally (on Windows: `winget install --id MuseScore.MuseScore`), "
+            "use the Docker worker image, or use the browser Print / PDF button."
         )
 
     pdf_out.parent.mkdir(parents=True, exist_ok=True)

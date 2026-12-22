@@ -24,6 +24,7 @@ interface FilterPanelProps {
   isReprocessing: boolean;
   onApply: (params: ReprocessParams) => Promise<void>;
   onExport: (fmt: ExportFormat) => Promise<void>;
+  onPrintPdf: () => void;
 }
 
 const GRID_OPTIONS: { value: QuantizeGrid; label: string }[] = [
@@ -44,6 +45,7 @@ export const FilterPanel: React.FC<FilterPanelProps> = ({
   isReprocessing,
   onApply,
   onExport,
+  onPrintPdf,
 }) => {
   const [grid, setGrid] = useState<QuantizeGrid>(job.settings.quantize_grid || '1/16_triplets');
   const [minVelocity, setMinVelocity] = useState<number>(job.settings.min_velocity ?? 0.25);
@@ -287,22 +289,36 @@ export const FilterPanel: React.FC<FilterPanelProps> = ({
           <button
             type="button"
             disabled={exportingFmt !== null || !job.artifacts.musicxml}
-            onClick={() => void handleExport('pdf')}
+            onClick={() => {
+              setExportError(null);
+              if (musescoreAvailable) {
+                void handleExport('pdf');
+              } else {
+                onPrintPdf();
+              }
+            }}
             className="flex items-center justify-between rounded-xl border border-studio-border bg-studio-bg px-3.5 py-2.5 text-xs font-medium text-studio-text transition hover:border-amber-accent/60 disabled:opacity-45"
           >
             <span className="flex items-center gap-2">
               <FileText className="h-4 w-4 text-amber-accent" />
-              Engraved PDF
+              {musescoreAvailable ? 'Engraved PDF' : 'Print / Save PDF'}
             </span>
             <span className="font-mono text-[11px] text-studio-muted">
-              {exportingFmt === 'pdf'
-                ? 'Rendering…'
-                : musescoreAvailable
-                  ? '.pdf'
-                  : 'Needs MuseScore'}
+              {exportingFmt === 'pdf' ? 'Rendering…' : '.pdf'}
             </span>
           </button>
         </div>
+
+        {!musescoreAvailable && (
+          <p className="mt-2.5 text-[11px] leading-relaxed text-studio-muted">
+            Using browser vector PDF print (MuseScore 4 CLI not detected). For native CLI
+            engraving on Windows, run{' '}
+            <code className="rounded bg-studio-bg px-1 py-0.5 font-mono text-[10px] text-studio-text">
+              winget install --id MuseScore.MuseScore
+            </code>
+            .
+          </p>
+        )}
 
         {exportError && (
           <div className="mt-3 flex items-start gap-2 rounded-lg border border-red-500/40 bg-red-500/10 p-2.5 text-xs text-red-200">

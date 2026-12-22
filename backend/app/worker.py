@@ -85,6 +85,18 @@ def _update_job(
         db.close()
 
 
+def _resolve_job_title(job: Job, source_audio_path: Path) -> str:
+    if job.title and job.title.strip():
+        return job.title.strip()
+    return (
+        source_audio_path.stem.removeprefix("source_")
+        .replace("_", " ")
+        .replace("-", " ")
+        .strip()
+        or "Song-to-Notes Transcription"
+    )
+
+
 def execute_full_pipeline(job_id: str) -> dict[str, Any]:
     """Run Stages 1 -> 5 (lazy PDF by default) and persist progress updates in the DB."""
     init_db()
@@ -96,13 +108,7 @@ def execute_full_pipeline(job_id: str) -> dict[str, Any]:
             raise ValueError(f"Job '{job_id}' not found.")
         source_audio_path = Path(job.source_audio_uri)
         pipeline_settings = PipelineSettings.from_dict(job.settings_json)
-        title = (
-            source_audio_path.stem.removeprefix("source_")
-            .replace("_", " ")
-            .replace("-", " ")
-            .strip()
-            or "Song-to-Notes Transcription"
-        )
+        title = _resolve_job_title(job, source_audio_path)
     finally:
         db.close()
 
@@ -112,10 +118,20 @@ def execute_full_pipeline(job_id: str) -> dict[str, Any]:
     try:
         # Stage 1: Standardization & Source Separation
         _update_job(job_id, status=JobStatus.SEPARATING, progress_pct=10, error_message="")
+        last_sep_pct = 10
+
+        def _on_sep_progress(fraction: float) -> None:
+            nonlocal last_sep_pct
+            pct = 10 + int(round(max(0.0, min(1.0, fraction)) * 24))
+            if pct > last_sep_pct:
+                last_sep_pct = pct
+                _update_job(job_id, status=JobStatus.SEPARATING, progress_pct=pct)
+
         sep_result = run_separation(
             input_audio_path=source_audio_path,
             job_dir=job_dir,
             chunk_duration_sec=pipeline_settings.chunk_duration_sec,
+            progress_callback=_on_sep_progress,
         )
         artifacts["stems"] = {
             stem: f"stems/{stem}.wav"
@@ -208,13 +224,7 @@ def execute_reprocess_score(job_id: str, new_settings: dict[str, Any]) -> dict[s
         merged.update({k: v for k, v in new_settings.items() if v is not None})
         pipeline_settings = PipelineSettings.from_dict(merged)
         source_path = Path(job.source_audio_uri)
-        title = (
-            source_path.stem.removeprefix("source_")
-            .replace("_", " ")
-            .replace("-", " ")
-            .strip()
-            or "Song-to-Notes Transcription"
-        )
+        title = _resolve_job_title(job, source_path)
         artifacts = dict(job.artifacts_json or {})
     finally:
         db.close()

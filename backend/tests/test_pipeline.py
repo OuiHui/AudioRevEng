@@ -332,12 +332,24 @@ def test_api_upload_validation_and_reprocess_and_export(tmp_path: Path):
     trav = client.get(f"/api/v1/jobs/{job_id}/artifacts/../../config.py")
     assert trav.status_code in (400, 404)
 
-    # Cleanup seeded record & directory
-    with SessionLocal() as db:
-        row = db.get(Job, job_id)
-        if row:
-            db.delete(row)
-            db.commit()
-    import shutil
+    # Rename song rejects blank titles and updates title + export filename
+    bad_rename = client.patch(f"/api/v1/jobs/{job_id}", json={"title": "   "})
+    assert bad_rename.status_code == 422
 
-    shutil.rmtree(job_dir, ignore_errors=True)
+    rename_resp = client.patch(f"/api/v1/jobs/{job_id}", json={"title": "My Renamed Demo"})
+    assert rename_resp.status_code == 200
+    assert rename_resp.json()["title"] == "My Renamed Demo"
+
+    from urllib.parse import unquote
+
+    renamed_xml = client.get(f"/api/v1/jobs/{job_id}/export/musicxml")
+    assert renamed_xml.status_code == 200
+    assert "My Renamed Demo.musicxml" in unquote(renamed_xml.headers.get("content-disposition", ""))
+
+    # Delete song removes DB record and artifact directory
+    del_resp = client.delete(f"/api/v1/jobs/{job_id}")
+    assert del_resp.status_code == 200
+    assert del_resp.json() == {"deleted": True, "id": job_id}
+    assert not job_dir.exists()
+    assert client.get(f"/api/v1/jobs/{job_id}").status_code == 404
+    assert client.delete(f"/api/v1/jobs/{job_id}").status_code == 404

@@ -1,21 +1,27 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Check,
   CheckCircle2,
+  ChevronDown,
   Loader2,
   Music,
+  Pencil,
   Plus,
+  Trash2,
   X,
   XCircle,
 } from 'lucide-react';
 import {
   createJob,
+  deleteJob,
   downloadExport,
   fetchCapabilities,
   fetchMusicXml,
   fetchSyncMap,
   getJob,
   listJobs,
+  renameJob,
   reprocessJob,
   subscribeJobEvents,
   type Capabilities,
@@ -28,6 +34,7 @@ import {
 } from './api/client';
 import { FilterPanel } from './components/FilterPanel';
 import { ScoreViewer, type ScoreViewerHandle } from './components/ScoreViewer';
+import { SongLibrary } from './components/SongLibrary';
 import { StemMixer } from './components/StemMixer';
 import { UploadDropzone } from './components/UploadDropzone';
 import { formatTimecode } from './utils/sync';
@@ -53,9 +60,13 @@ const STATUS_RANK: Record<JobStatus, number> = {
 function App() {
   const scoreRef = useRef<ScoreViewerHandle | null>(null);
   const unsubscribeRef = useRef<(() => void) | null>(null);
+  const libraryRef = useRef<HTMLDivElement | null>(null);
 
   const [capabilities, setCapabilities] = useState<Capabilities | null>(null);
   const [showCapBanner, setShowCapBanner] = useState(true);
+  const [showLibraryMenu, setShowLibraryMenu] = useState(false);
+  const [isRenamingHeader, setIsRenamingHeader] = useState(false);
+  const [headerDraftTitle, setHeaderDraftTitle] = useState('');
   const [recentJobs, setRecentJobs] = useState<JobRecord[]>([]);
   const [activeJob, setActiveJob] = useState<JobRecord | null>(null);
   const [xmlText, setXmlText] = useState<string | null>(null);
@@ -128,6 +139,25 @@ function App() {
     [loadScoreAssets, refreshRecentJobs]
   );
 
+  // Close header Songs popover on outside click or Escape.
+  useEffect(() => {
+    if (!showLibraryMenu) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (libraryRef.current && !libraryRef.current.contains(e.target as Node)) {
+        setShowLibraryMenu(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowLibraryMenu(false);
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [showLibraryMenu]);
+
   // Initial load: capabilities & recent jobs.
   useEffect(() => {
     fetchCapabilities()
@@ -161,6 +191,8 @@ function App() {
   };
 
   const handleSelectJob = async (jobId: string) => {
+    setShowLibraryMenu(false);
+    setIsRenamingHeader(false);
     if (!jobId) {
       unsubscribeRef.current?.();
       setActiveJob(null);
@@ -184,6 +216,42 @@ function App() {
     }
   };
 
+  const handleRenameJob = async (jobId: string, newTitle: string) => {
+    setGlobalError(null);
+    try {
+      const updated = await renameJob(jobId, newTitle);
+      setRecentJobs((prev) => prev.map((j) => (j.id === jobId ? updated : j)));
+      setActiveJob((prev) => (prev && prev.id === jobId ? updated : prev));
+    } catch (err) {
+      setGlobalError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleDeleteJob = async (jobId: string) => {
+    setGlobalError(null);
+    try {
+      await deleteJob(jobId);
+      setRecentJobs((prev) => prev.filter((j) => j.id !== jobId));
+      if (activeJob?.id === jobId) {
+        unsubscribeRef.current?.();
+        setActiveJob(null);
+        setXmlText(null);
+        setSyncMap(null);
+        setIsRenamingHeader(false);
+      }
+    } catch (err) {
+      setGlobalError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleCommitHeaderRename = async () => {
+    if (!activeJob) return;
+    const trimmed = headerDraftTitle.trim();
+    setIsRenamingHeader(false);
+    if (!trimmed || trimmed === (activeJob.title || activeJob.filename)) return;
+    await handleRenameJob(activeJob.id, trimmed);
+  };
+
   const handleReprocess = async (params: ReprocessParams) => {
     if (!activeJob) return;
     setGlobalError(null);
@@ -202,8 +270,20 @@ function App() {
   const handleExport = async (fmt: ExportFormat) => {
     if (!activeJob) return;
     const ext = fmt === 'musicxml' ? 'musicxml' : fmt === 'midi' ? 'mid' : 'pdf';
-    const base = activeJob.filename.replace(/\.[^.]+$/, '') || activeJob.id;
+    const base =
+      (activeJob.title || activeJob.filename.replace(/\.[^.]+$/, '') || activeJob.id).replace(
+        /[<>:"/\\|?*]+/g,
+        '_'
+      );
     await downloadExport(activeJob.export_urls[fmt], `${base}.${ext}`);
+  };
+
+  const handlePrintPdf = () => {
+    if (!activeJob) return;
+    const ok = scoreRef.current?.printScore(activeJob.title || activeJob.filename);
+    if (!ok) {
+      setGlobalError('Score is still rendering—please try Print / Save PDF again in a moment.');
+    }
   };
 
   const missingDeps: string[] = [];
@@ -235,9 +315,60 @@ function App() {
 
           {activeJob && (
             <div className="hidden min-w-0 items-center gap-2 border-l border-studio-border pl-3 md:flex">
-              <span className="max-w-[240px] truncate text-sm font-medium text-studio-text">
-                {activeJob.filename}
-              </span>
+              {isRenamingHeader ? (
+                <div className="flex items-center gap-1">
+                  <input
+                    type="text"
+                    value={headerDraftTitle}
+                    onChange={(e) => setHeaderDraftTitle(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        void handleCommitHeaderRename();
+                      } else if (e.key === 'Escape') {
+                        setIsRenamingHeader(false);
+                      }
+                    }}
+                    autoFocus
+                    maxLength={120}
+                    aria-label="Rename active song"
+                    className="w-48 rounded-md border border-amber-accent/70 bg-studio-bg px-2 py-0.5 text-sm text-studio-text outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handleCommitHeaderRename()}
+                    className="rounded p-1 text-amber-accent hover:bg-studio-elevated"
+                    title="Save name"
+                    aria-label="Save name"
+                  >
+                    <Check className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setIsRenamingHeader(false)}
+                    className="rounded p-1 text-studio-muted hover:bg-studio-elevated hover:text-studio-text"
+                    title="Cancel"
+                    aria-label="Cancel rename"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setHeaderDraftTitle(activeJob.title || activeJob.filename);
+                    setIsRenamingHeader(true);
+                  }}
+                  className="group flex max-w-[260px] items-center gap-1.5 rounded-md px-1.5 py-0.5 text-left transition hover:bg-studio-elevated"
+                  title="Click to rename song"
+                >
+                  <span className="truncate text-sm font-medium text-studio-text">
+                    {activeJob.title || activeJob.filename}
+                  </span>
+                  <Pencil className="h-3 w-3 shrink-0 text-studio-muted opacity-0 transition group-hover:opacity-100" />
+                </button>
+              )}
               {activeJob.detected_bpm && (
                 <span className="rounded-md bg-studio-elevated px-2 py-0.5 font-mono text-[11px] text-amber-soft">
                   {Math.round(activeJob.detected_bpm)} BPM
@@ -263,21 +394,47 @@ function App() {
         </div>
 
         <div className="flex items-center gap-2">
-          {recentJobs.length > 0 && (
-            <select
-              value={activeJob?.id || ''}
-              onChange={(e) => void handleSelectJob(e.target.value)}
-              className="hidden max-w-[210px] truncate rounded-lg border border-studio-border bg-studio-bg px-2.5 py-1.5 text-xs text-studio-text outline-none focus:border-amber-accent sm:block"
-              aria-label="Recent transcriptions"
+          <div ref={libraryRef} className="relative">
+            <button
+              type="button"
+              onClick={() => {
+                setShowLibraryMenu((prev) => !prev);
+                void refreshRecentJobs();
+              }}
+              className="flex items-center gap-1.5 rounded-lg border border-studio-border bg-studio-bg px-2.5 py-1.5 text-xs font-medium text-studio-text transition hover:border-amber-accent/60"
+              aria-expanded={showLibraryMenu}
+              aria-haspopup="true"
             >
-              <option value="">Recent jobs ({recentJobs.length})</option>
-              {recentJobs.map((j) => (
-                <option key={j.id} value={j.id}>
-                  {j.filename} · {j.status}
-                </option>
-              ))}
-            </select>
-          )}
+              <span>Songs ({recentJobs.length})</span>
+              <ChevronDown className="h-3.5 w-3.5 text-studio-muted" />
+            </button>
+
+            {showLibraryMenu && (
+              <div className="absolute right-0 top-full z-40 mt-2 w-80 overflow-hidden rounded-xl border border-studio-border bg-studio-surface shadow-2xl sm:w-96">
+                <div className="flex items-center justify-between border-b border-studio-border px-3 py-2">
+                  <span className="font-mono text-[10px] uppercase tracking-[0.16em] text-studio-muted">
+                    Manage Songs
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowLibraryMenu(false)}
+                    className="rounded p-0.5 text-studio-muted hover:text-studio-text"
+                    aria-label="Close songs menu"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+                <SongLibrary
+                  jobs={recentJobs}
+                  activeJobId={activeJob?.id}
+                  variant="popover"
+                  onSelect={(id) => void handleSelectJob(id)}
+                  onRename={handleRenameJob}
+                  onDelete={handleDeleteJob}
+                />
+              </div>
+            )}
+          </div>
           {activeJob && (
             <button
               type="button"
@@ -336,8 +493,16 @@ function App() {
 
       {/* Main Content */}
       {!activeJob ? (
-        <main className="flex flex-1 items-start justify-center overflow-y-auto">
+        <main className="flex flex-1 flex-col items-center overflow-y-auto">
           <UploadDropzone isUploading={isUploading} onUpload={handleUpload} />
+          <SongLibrary
+            jobs={recentJobs}
+            activeJobId={null}
+            variant="panel"
+            onSelect={(id) => void handleSelectJob(id)}
+            onRename={handleRenameJob}
+            onDelete={handleDeleteJob}
+          />
         </main>
       ) : activeJob.status === 'READY' ? (
         <div className="flex min-h-0 flex-1 flex-col">
@@ -354,6 +519,7 @@ function App() {
               isReprocessing={isReprocessing}
               onApply={handleReprocess}
               onExport={handleExport}
+              onPrintPdf={handlePrintPdf}
             />
           </div>
           <StemMixer
@@ -373,7 +539,7 @@ function App() {
                   {activeJob.status === 'FAILED' ? 'Pipeline Failed' : 'Transcribing Track'}
                 </p>
                 <h2 className="mt-1 truncate text-lg font-semibold text-studio-text">
-                  {activeJob.filename}
+                  {activeJob.title || activeJob.filename}
                 </h2>
               </div>
               <span className="font-mono text-2xl font-medium text-amber-accent">
@@ -430,13 +596,23 @@ function App() {
                 <div className="rounded-xl border border-red-500/40 bg-red-500/10 p-3.5 text-xs leading-relaxed text-red-200">
                   {activeJob.error_message || 'An unexpected error occurred during processing.'}
                 </div>
-                <button
-                  type="button"
-                  onClick={() => void handleSelectJob('')}
-                  className="w-full rounded-xl border border-studio-border bg-studio-elevated py-2.5 text-sm font-medium text-studio-text transition hover:border-amber-accent/60"
-                >
-                  Back to Upload
-                </button>
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleSelectJob('')}
+                    className="flex-1 rounded-xl border border-studio-border bg-studio-elevated py-2.5 text-sm font-medium text-studio-text transition hover:border-amber-accent/60"
+                  >
+                    Back to Upload
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleDeleteJob(activeJob.id)}
+                    className="flex items-center justify-center gap-1.5 rounded-xl border border-red-500/40 bg-red-500/15 px-4 py-2.5 text-sm font-medium text-red-200 transition hover:bg-red-500/25"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                    Remove
+                  </button>
+                </div>
               </div>
             )}
           </div>

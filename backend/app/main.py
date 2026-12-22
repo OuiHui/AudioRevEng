@@ -6,8 +6,10 @@ import asyncio
 import importlib.util
 import json
 import logging
+import re
 import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import AsyncGenerator, Literal
 
@@ -28,9 +30,10 @@ from .models import (
     JobResponse,
     JobSettingsSchema,
     JobStatus,
+    JobUpdateRequest,
     ReprocessRequest,
 )
-from .storage import get_storage
+from .storage import clear_job_artifacts, get_storage
 from .worker import enqueue_full_pipeline, execute_reprocess_score
 from pipeline.common import (
     PITCHED_STEMS,
@@ -75,6 +78,28 @@ def _export_url(job_id: str, fmt: str) -> str:
     return f"{settings.api_prefix}/jobs/{job_id}/export/{fmt}"
 
 
+def _default_job_title(source_audio_uri: str) -> str:
+    return (
+        Path(source_audio_uri).stem.removeprefix("source_")
+        .replace("_", " ")
+        .replace("-", " ")
+        .strip()
+        or "Untitled Song"
+    )
+
+
+def _job_title(job: Job) -> str:
+    if job.title and job.title.strip():
+        return job.title.strip()
+    return _default_job_title(job.source_audio_uri)
+
+
+def _safe_export_basename(job: Job) -> str:
+    raw = _job_title(job)
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", raw).strip(" ._")
+    return cleaned or job.id
+
+
 def _serialize_job(job: Job, reprocess_elapsed_ms: float | None = None) -> JobResponse:
     artifacts_raw = job.artifacts_json or {}
     stems_raw = artifacts_raw.get("stems") or {}
@@ -110,6 +135,7 @@ def _serialize_job(job: Job, reprocess_elapsed_ms: float | None = None) -> JobRe
     filename = Path(job.source_audio_uri).name.removeprefix("source_")
     return JobResponse(
         id=job.id,
+        title=_job_title(job),
         status=job.status,
         progress_pct=job.progress_pct,
         error_message=job.error_message,
@@ -225,6 +251,7 @@ def create_job(
     default_settings = JobSettingsSchema(stems=parsed_stems).model_dump()
     job = Job(
         id=job_id,
+        title=_default_job_title(saved_uri),
         status=JobStatus.QUEUED.value,
         progress_pct=0,
         error_message=None,
@@ -293,6 +320,33 @@ def get_job(job_id: str, db: Session = Depends(get_db)) -> JobResponse:
     return _serialize_job(job)
 
 
+@app.patch(f"{settings.api_prefix}/jobs/{{job_id}}", response_model=JobResponse)
+def update_job(
+    job_id: str,
+    payload: JobUpdateRequest,
+    db: Session = Depends(get_db),
+) -> JobResponse:
+    job = db.get(Job, job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    job.title = payload.title
+    job.updated_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(job)
+    return _serialize_job(job)
+
+
+@app.delete(f"{settings.api_prefix}/jobs/{{job_id}}")
+def delete_job(job_id: str, db: Session = Depends(get_db)) -> dict[str, object]:
+    job = db.get(Job, job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    db.delete(job)
+    db.commit()
+    clear_job_artifacts(get_storage(), job_id)
+    return {"deleted": True, "id": job_id}
+
+
 @app.post(f"{settings.api_prefix}/jobs/{{job_id}}/reprocess", response_model=JobResponse)
 def reprocess_job(
     job_id: str,
@@ -352,7 +406,7 @@ def export_artifact(
     if job is None:
         raise HTTPException(status_code=404, detail="Job not found.")
     storage = get_storage()
-    stem_base = Path(job.source_audio_uri).stem.removeprefix("source_") or job_id
+    stem_base = _safe_export_basename(job)
 
     if fmt == "musicxml":
         path = storage.resolve_local_path(job_id, "score.musicxml")

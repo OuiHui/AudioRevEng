@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import subprocess
+import tempfile
 import wave
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -241,6 +242,43 @@ def find_ffmpeg() -> str | None:
         return None
 
 
+def ensure_ffmpeg_on_path() -> str | None:
+    """Ensure a callable `ffmpeg` executable is on PATH, shimming imageio-ffmpeg if needed."""
+    existing = shutil.which("ffmpeg")
+    if existing:
+        return existing
+
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        return None
+
+    ffmpeg_path = Path(ffmpeg)
+    target_name = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
+    shim_dir = Path(tempfile.gettempdir()) / "song_to_notes_bin"
+    shim_path = shim_dir / target_name
+
+    try:
+        shim_dir.mkdir(parents=True, exist_ok=True)
+        src_size = ffmpeg_path.stat().st_size
+        if not shim_path.is_file() or shim_path.stat().st_size != src_size:
+            if shim_path.exists() or shim_path.is_symlink():
+                shim_path.unlink()
+            if os.name == "nt":
+                try:
+                    os.link(ffmpeg_path, shim_path)
+                except OSError:
+                    shutil.copy2(ffmpeg_path, shim_path)
+            else:
+                os.symlink(ffmpeg_path, shim_path)
+        shim_dir_str = str(shim_dir)
+        path_parts = os.environ.get("PATH", "").split(os.pathsep)
+        if shim_dir_str not in path_parts:
+            os.environ["PATH"] = os.pathsep.join([shim_dir_str, *path_parts])
+        return shutil.which("ffmpeg") or str(shim_path)
+    except OSError:
+        return str(ffmpeg_path)
+
+
 def find_ffprobe() -> str | None:
     """Locate ffprobe binary from env or PATH."""
     explicit = os.getenv("FFPROBE_BIN")
@@ -261,10 +299,19 @@ def find_musescore() -> str | None:
     common_paths = [
         Path(r"C:\Program Files\MuseScore 4\bin\MuseScore4.exe"),
         Path(r"C:\Program Files\MuseScore 3\bin\MuseScore3.exe"),
+        Path(r"C:\Program Files (x86)\MuseScore 4\bin\MuseScore4.exe"),
         Path("/Applications/MuseScore 4.app/Contents/MacOS/mscore"),
         Path("/usr/bin/mscore"),
         Path("/usr/local/bin/mscore"),
     ]
+    local_app_data = os.getenv("LOCALAPPDATA")
+    if local_app_data:
+        common_paths.extend(
+            [
+                Path(local_app_data) / "Programs" / "MuseScore 4" / "bin" / "MuseScore4.exe",
+                Path(local_app_data) / "Programs" / "MuseScore 3" / "bin" / "MuseScore3.exe",
+            ]
+        )
     for path in common_paths:
         if path.is_file():
             return str(path)

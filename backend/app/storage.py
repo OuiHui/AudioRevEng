@@ -154,6 +154,12 @@ def get_storage() -> StorageBackend:
 
 
 def clear_job_artifacts(storage: StorageBackend, job_id: str) -> None:
-    jdir = storage.job_dir(job_id)
+    safe_id = _validate_job_id(job_id)
+    if isinstance(storage, LocalStorageBackend):
+        jdir = (storage.root / safe_id).resolve()
+        if _is_within(jdir, storage.root) and jdir.is_dir():
+            shutil.rmtree(jdir, ignore_errors=True)
+        return
+    jdir = storage.job_dir(safe_id)
     if jdir.is_dir():
         shutil.rmtree(jdir, ignore_errors=True)

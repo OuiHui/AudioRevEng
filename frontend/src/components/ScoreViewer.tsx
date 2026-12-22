@@ -7,6 +7,7 @@ import { timeToScorePosition } from '../utils/sync';
 export interface ScoreViewerHandle {
   syncToTime: (timeSec: number) => void;
   resetCursor: () => void;
+  printScore: (title?: string) => boolean;
 }
 
 interface ScoreViewerProps {
@@ -165,6 +166,70 @@ export const ScoreViewer = React.forwardRef<ScoreViewerHandle, ScoreViewerProps>
           } catch {
             // noop
           }
+        },
+        printScore(title?: string) {
+          const container = containerRef.current;
+          if (!container) return false;
+          const svgs = Array.from(container.querySelectorAll('svg'));
+          if (svgs.length === 0) return false;
+
+          const safeTitle = (title || 'Song-to-Notes Score')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;');
+          const markup = svgs
+            .map((svg) => {
+              const clone = svg.cloneNode(true) as SVGElement;
+              clone.style.width = '100%';
+              clone.style.height = 'auto';
+              clone.style.display = 'block';
+              return `<div class="score-page">${clone.outerHTML}</div>`;
+            })
+            .join('');
+
+          const iframe = document.createElement('iframe');
+          iframe.style.position = 'fixed';
+          iframe.style.right = '0';
+          iframe.style.bottom = '0';
+          iframe.style.width = '0';
+          iframe.style.height = '0';
+          iframe.style.border = '0';
+          iframe.setAttribute('aria-hidden', 'true');
+          document.body.appendChild(iframe);
+
+          const doc = iframe.contentDocument || iframe.contentWindow?.document;
+          const win = iframe.contentWindow;
+          if (!doc || !win) {
+            iframe.remove();
+            return false;
+          }
+
+          doc.open();
+          doc.write(`<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>${safeTitle}</title>
+  <style>
+    @page { margin: 12mm; }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 0; background: #fff; color: #111; }
+    .score-page { width: 100%; margin: 0 0 12px 0; break-inside: avoid; }
+    .score-page + .score-page { break-before: page; }
+    svg { width: 100% !important; height: auto !important; display: block; }
+  </style>
+</head>
+<body>${markup}</body>
+</html>`);
+          doc.close();
+
+          const cleanup = () => window.setTimeout(() => iframe.remove(), 1000);
+          win.addEventListener('afterprint', cleanup, { once: true });
+          window.setTimeout(() => {
+            win.focus();
+            win.print();
+          }, 150);
+          return true;
         },
         syncToTime(timeSec: number) {
           const osmd = osmdRef.current;

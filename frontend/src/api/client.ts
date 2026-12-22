@@ -32,6 +32,7 @@ export interface JobArtifacts {
 
 export interface JobRecord {
   id: string;
+  title: string;
   status: JobStatus;
   progress_pct: number;
   error_message: string | null;
@@ -134,6 +135,23 @@ export async function getJob(jobId: string): Promise<JobRecord> {
   });
   if (!res.ok) throw new Error(await readErrorMessage(res));
   return (await res.json()) as JobRecord;
+}
+
+export async function renameJob(jobId: string, title: string): Promise<JobRecord> {
+  const res = await fetch(`${API_BASE}/jobs/${encodeURIComponent(jobId)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title }),
+  });
+  if (!res.ok) throw new Error(await readErrorMessage(res));
+  return (await res.json()) as JobRecord;
+}
+
+export async function deleteJob(jobId: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/jobs/${encodeURIComponent(jobId)}`, {
+    method: 'DELETE',
+  });
+  if (!res.ok) throw new Error(await readErrorMessage(res));
 }
 
 export function subscribeJobEvents(
