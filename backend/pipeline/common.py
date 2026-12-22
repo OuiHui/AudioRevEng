@@ -203,6 +203,7 @@ class PipelineSettings:
     onset_threshold: float = 0.5
     frame_threshold: float = 0.3
     chunk_duration_sec: int = 90
+    skip_separation: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -211,8 +212,11 @@ class PipelineSettings:
     def from_dict(cls, data: dict[str, Any] | None) -> PipelineSettings:
         if not data:
             return cls()
+        skip_separation = bool(data.get("skip_separation", False))
         stems = [s for s in data.get("stems", list(PITCHED_STEMS)) if s in PITCHED_STEMS]
-        if not stems:
+        if skip_separation:
+            stems = ["other"]
+        elif not stems:
             stems = list(PITCHED_STEMS)
         return cls(
             stems=stems,
@@ -223,6 +227,7 @@ class PipelineSettings:
             onset_threshold=float(data.get("onset_threshold", 0.5)),
             frame_threshold=float(data.get("frame_threshold", 0.3)),
             chunk_duration_sec=int(data.get("chunk_duration_sec", 90)),
+            skip_separation=skip_separation,
         )
 
 

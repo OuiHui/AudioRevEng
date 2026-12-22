@@ -60,6 +60,7 @@ class JobSettingsSchema(BaseModel):
     min_velocity: float = Field(default=0.25, ge=0.05, le=0.95)
     min_duration_ms: float = Field(default=50.0, ge=20.0, le=300.0)
     split_point_midi: int = Field(default=60, ge=36, le=84)
+    skip_separation: bool = False
 
 
 class ReprocessRequest(BaseModel):

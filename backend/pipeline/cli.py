@@ -102,6 +102,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--split-point-midi", type=int, default=DEFAULT_SPLIT_POINT_MIDI)
     parser.add_argument("--chunk-duration", type=int, default=90)
     parser.add_argument(
+        "--skip-separation",
+        action="store_true",
+        help="Skip Stage 1 htdemucs separation for solo-instrument or pre-isolated tracks",
+    )
+    parser.add_argument(
         "--reprocess",
         action="store_true",
         help="Skip Stages 1-2 & beat tracking; regenerate from cached raw_events.json & beat_grid.json",
@@ -122,6 +127,8 @@ def main(argv: list[str] | None = None) -> int:
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
     stems = [s.strip() for s in args.stems.split(",") if s.strip() in PITCHED_STEMS]
+    if args.skip_separation:
+        stems = ["other"]
     settings = PipelineSettings(
         stems=stems or list(PITCHED_STEMS),
         quantize_grid=args.grid,
@@ -129,6 +136,7 @@ def main(argv: list[str] | None = None) -> int:
         min_duration_ms=args.min_duration_ms,
         split_point_midi=args.split_point_midi,
         chunk_duration_sec=args.chunk_duration,
+        skip_separation=args.skip_separation,
     )
 
     if args.reprocess:
@@ -152,6 +160,7 @@ def main(argv: list[str] | None = None) -> int:
         input_audio_path=input_path,
         job_dir=out_dir,
         chunk_duration_sec=settings.chunk_duration_sec,
+        skip_separation=settings.skip_separation,
     )
     run_transcription(
         job_id=args.job_id,

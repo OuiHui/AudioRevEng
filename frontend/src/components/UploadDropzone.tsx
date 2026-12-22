@@ -8,7 +8,7 @@ const MAX_DURATION_SEC = 300; // 5 minutes MVP cap
 interface UploadDropzoneProps {
   disabled?: boolean;
   isUploading: boolean;
-  onUpload: (file: File, stems: PitchedStem[]) => Promise<void>;
+  onUpload: (file: File, stems: PitchedStem[], skipSeparation: boolean) => Promise<void>;
 }
 
 const STEM_OPTIONS: { id: PitchedStem; label: string; hint: string }[] = [
@@ -58,6 +58,7 @@ export const UploadDropzone: React.FC<UploadDropzoneProps> = ({
     'bass',
     'other',
   ]);
+  const [skipSeparation, setSkipSeparation] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
 
   const toggleStem = (stem: PitchedStem) => {
@@ -88,9 +89,9 @@ export const UploadDropzone: React.FC<UploadDropzoneProps> = ({
         return;
       }
 
-      await onUpload(file, selectedStems);
+      await onUpload(file, skipSeparation ? ['other'] : selectedStems, skipSeparation);
     },
-    [disabled, isUploading, onUpload, selectedStems]
+    [disabled, isUploading, onUpload, selectedStems, skipSeparation]
   );
 
   return (
@@ -167,25 +168,35 @@ export const UploadDropzone: React.FC<UploadDropzoneProps> = ({
       )}
 
       <div className="rounded-2xl border border-studio-border bg-studio-surface p-4">
-        <div className="mb-3 flex items-center justify-between">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <span className="font-mono text-[11px] uppercase tracking-[0.18em] text-studio-muted">
             Stems to Transcribe
           </span>
-          <span className="text-xs text-studio-muted">Drums kept for audio mix playback</span>
+          <label className="flex cursor-pointer items-center gap-2 text-xs text-studio-text">
+            <input
+              type="checkbox"
+              checked={skipSeparation}
+              onChange={(e) => setSkipSeparation(e.target.checked)}
+              className="h-3.5 w-3.5 rounded border-studio-border bg-studio-bg accent-amber-accent"
+            />
+            <span>Skip separation (solo / isolated track)</span>
+          </label>
         </div>
         <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
           {STEM_OPTIONS.map((opt) => {
-            const checked = selectedStems.includes(opt.id);
+            const checked = skipSeparation ? opt.id === 'other' : selectedStems.includes(opt.id);
             return (
               <button
                 key={opt.id}
                 type="button"
+                disabled={skipSeparation}
                 onClick={() => toggleStem(opt.id)}
                 className={[
                   'flex items-start gap-2.5 rounded-xl border p-3 text-left transition-colors',
                   checked
                     ? 'border-amber-accent/60 bg-amber-accent/10 text-studio-text'
                     : 'border-studio-border bg-studio-bg/60 text-studio-muted hover:border-studio-muted/50',
+                  skipSeparation ? 'cursor-not-allowed opacity-70' : '',
                 ].join(' ')}
               >
                 <CheckCircle2

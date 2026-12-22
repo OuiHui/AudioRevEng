@@ -202,6 +202,7 @@ def list_jobs(limit: int = 20, db: Session = Depends(get_db)) -> list[JobRespons
 def create_job(
     file: UploadFile = File(...),
     stems: str | None = Form(default=None),
+    skip_separation: bool = Form(default=False),
     db: Session = Depends(get_db),
 ) -> JobCreateResponse:
     filename = file.filename or ""
@@ -248,7 +249,13 @@ def create_job(
             ),
         )
 
-    default_settings = JobSettingsSchema(stems=parsed_stems).model_dump()
+    if skip_separation:
+        parsed_stems = ["other"]
+
+    default_settings = JobSettingsSchema(
+        stems=parsed_stems,
+        skip_separation=skip_separation,
+    ).model_dump()
     job = Job(
         id=job_id,
         title=_default_job_title(saved_uri),

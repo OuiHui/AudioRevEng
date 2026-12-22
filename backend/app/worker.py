@@ -132,6 +132,7 @@ def execute_full_pipeline(job_id: str) -> dict[str, Any]:
             job_dir=job_dir,
             chunk_duration_sec=pipeline_settings.chunk_duration_sec,
             progress_callback=_on_sep_progress,
+            skip_separation=pipeline_settings.skip_separation,
         )
         artifacts["stems"] = {
             stem: f"stems/{stem}.wav"

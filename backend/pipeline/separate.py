@@ -205,6 +205,49 @@ def _demucs_progress_hook(
             demucs_mod.apply_model = orig_apply_model
 
 
+def _cuda_info() -> tuple[bool, int]:
+    """Return (has_cuda, compute_capability_major) for device 0."""
+    try:
+        import torch  # type: ignore
+
+        if not torch.cuda.is_available():
+            return False, 0
+        try:
+            major, _minor = torch.cuda.get_device_capability(0)
+            return True, int(major)
+        except Exception:
+            return True, 0
+    except ImportError:
+        return False, 0
+
+
+def _should_use_autocast(has_cuda: bool, compute_major: int) -> bool:
+    """Only enable PyTorch autocast on Tensor Core GPUs (Volta+ / sm_70+).
+
+    CPU autocast defaults to bfloat16, which is >100x slower on AVX2-only CPUs,
+    and pre-Volta GPUs (e.g. Maxwell GTX 980 / sm_52) lack Tensor Cores.
+    """
+    return has_cuda and compute_major >= 7
+
+
+def _demucs_params_for_device(has_cuda: bool) -> dict[str, object]:
+    """Tune Demucs inference parameters for GPU quality vs CPU latency."""
+    if has_cuda:
+        return {
+            "segment_size": "Default",
+            "shifts": 1,
+            "overlap": 0.25,
+            "segments_enabled": True,
+        }
+    # CPU fast defaults: skip random shift padding and lower segment overlap (1.33x -> 1.11x work).
+    return {
+        "segment_size": "Default",
+        "shifts": 0,
+        "overlap": 0.1,
+        "segments_enabled": True,
+    }
+
+
 class AudioSeparatorEngine:
     """Default MVP Stage 1 engine using audio-separator with htdemucs."""
 
@@ -259,23 +302,33 @@ class AudioSeparatorEngine:
             sf.write(str(pcm16_path), data, sr, subtype="PCM_16")
             separator_input_path = pcm16_path
 
-        try:
-            import torch  # type: ignore
+        has_cuda, compute_major = _cuda_info()
+        use_autocast = _should_use_autocast(has_cuda, compute_major)
+        demucs_params = _demucs_params_for_device(has_cuda)
 
-            if not torch.cuda.is_available():
-                logger.info(
-                    "Running %s on CPU (no CUDA GPU detected); separating %.1fs of audio "
-                    "can take several minutes.",
-                    self.model_filename,
-                    input_duration_sec,
-                )
-        except ImportError:
-            pass
+        if not has_cuda:
+            logger.info(
+                "Running %s on CPU (no CUDA GPU detected); using fp32 (autocast disabled), "
+                "shifts=%s, overlap=%s for %.1fs of audio.",
+                self.model_filename,
+                demucs_params["shifts"],
+                demucs_params["overlap"],
+                input_duration_sec,
+            )
+        elif not use_autocast:
+            logger.info(
+                "Running %s on CUDA sm_%d.x without autocast (no Tensor Cores detected).",
+                self.model_filename,
+                compute_major,
+            )
 
         logger.info(
-            "Running audio-separator (%s) with chunk_duration=%ss on %s",
+            "Running audio-separator (%s) with chunk_duration=%ss, use_autocast=%s, "
+            "demucs_params=%s on %s",
             self.model_filename,
             safe_chunk,
+            use_autocast,
+            demucs_params,
             separator_input_path,
         )
 
@@ -283,13 +336,8 @@ class AudioSeparatorEngine:
             output_dir=str(raw_out_dir),
             output_format="WAV",
             chunk_duration=safe_chunk,
-            use_autocast=True,
-            demucs_params={
-                "segment_size": "Default",
-                "shifts": 1,
-                "overlap": 0.25,
-                "segments_enabled": True,
-            },
+            use_autocast=use_autocast,
+            demucs_params=demucs_params,
         )
         separator.load_model(model_filename=self.model_filename)
         with _demucs_progress_hook(input_duration_sec, progress_callback):
@@ -327,14 +375,35 @@ def run_separation(
     chunk_duration_sec: int = 90,
     separator: StemSeparator | None = None,
     progress_callback: Callable[[float], None] | None = None,
+    skip_separation: bool = False,
 ) -> SeparationResult:
-    """Execute Stage 1 end-to-end into `artifacts/{job_id}/`."""
+    """Execute Stage 1 end-to-end into `artifacts/{job_id}/`.
+
+    When `skip_separation=True`, skips `htdemucs` and copies `input_std.wav` directly to
+    `stems/other.wav` for solo-instrument or pre-isolated tracks.
+    """
     out_dir = Path(job_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     input_std_path = out_dir / "input_std.wav"
     stems_dir = out_dir / "stems"
 
     duration_sec = standardize_audio(input_audio_path, input_std_path)
+    if skip_separation:
+        stems_dir.mkdir(parents=True, exist_ok=True)
+        other_path = stems_dir / "other.wav"
+        shutil.copy2(str(input_std_path), str(other_path))
+        logger.info(
+            "Skipping source separation; using standardized audio directly at %s",
+            other_path,
+        )
+        if progress_callback is not None:
+            progress_callback(1.0)
+        return SeparationResult(
+            input_std_path=input_std_path,
+            duration_sec=duration_sec,
+            stem_paths={"other": other_path},
+        )
+
     engine = separator or AudioSeparatorEngine()
     if isinstance(engine, AudioSeparatorEngine):
         stem_paths = engine.separate(

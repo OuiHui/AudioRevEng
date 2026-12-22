@@ -40,7 +40,13 @@ from pipeline.quantize import (
     quantize_events_to_parts,
     time_to_beat,
 )
-from pipeline.separate import standardize_audio
+from pipeline.separate import (
+    AudioSeparatorEngine,
+    _demucs_params_for_device,
+    _should_use_autocast,
+    run_separation,
+    standardize_audio,
+)
 
 
 def _write_test_wav(path: Path, duration_sec: float = 2.0, sr: int = 44100, amplitude: float = 0.25) -> Path:
@@ -252,6 +258,79 @@ def test_input_validation_silence_and_corrupt_and_duration(tmp_path: Path):
 
     with pytest.raises(ValueError, match="exceeds"):
         standardize_audio(short_ok, tmp_path / "std2.wav", max_duration_sec=0.5)
+
+
+def test_stage1_autocast_and_demucs_params_tuning(tmp_path: Path, monkeypatch):
+    import sys
+    import types
+
+    assert _should_use_autocast(False, 0) is False
+    assert _should_use_autocast(True, 5) is False  # Maxwell (e.g. GTX 980 / sm_52)
+    assert _should_use_autocast(True, 6) is False  # Pascal
+    assert _should_use_autocast(True, 7) is True  # Volta/Turing+
+
+    cpu_params = _demucs_params_for_device(False)
+    assert cpu_params["shifts"] == 0
+    assert cpu_params["overlap"] == 0.1
+    gpu_params = _demucs_params_for_device(True)
+    assert gpu_params["shifts"] == 1
+    assert gpu_params["overlap"] == 0.25
+
+    # Verify AudioSeparatorEngine passes use_autocast=False and CPU params when CUDA is absent.
+    captured: dict[str, object] = {}
+
+    class FakeSeparator:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+            self.output_dir = kwargs["output_dir"]
+
+        def load_model(self, model_filename):
+            captured["model_filename"] = model_filename
+
+        def separate(self, input_path):
+            out_dir = Path(self.output_dir)
+            paths = []
+            for stem in ("vocals", "bass", "other", "drums"):
+                p = out_dir / f"track_({stem}).wav"
+                p.write_bytes(b"RIFF")
+                paths.append(str(p))
+            return paths
+
+    fake_sep_mod = types.ModuleType("audio_separator.separator")
+    fake_sep_mod.Separator = FakeSeparator
+    fake_pkg = types.ModuleType("audio_separator")
+    monkeypatch.setitem(sys.modules, "audio_separator", fake_pkg)
+    monkeypatch.setitem(sys.modules, "audio_separator.separator", fake_sep_mod)
+    monkeypatch.setattr("pipeline.separate.ensure_ffmpeg_on_path", lambda: "ffmpeg")
+    monkeypatch.setattr("pipeline.separate._cuda_info", lambda: (False, 0))
+
+    src = _write_test_wav(tmp_path / "in.wav", duration_sec=0.5, amplitude=0.2)
+    stems = AudioSeparatorEngine().separate(src, tmp_path / "stems", chunk_duration_sec=90)
+    assert captured["use_autocast"] is False
+    assert captured["demucs_params"] == cpu_params
+    assert set(stems.keys()) == {"vocals", "bass", "other", "drums"}
+
+
+def test_run_separation_skip_separation_fast_path(tmp_path: Path):
+    src = _write_test_wav(tmp_path / "solo.wav", duration_sec=0.5, amplitude=0.2)
+    progress: list[float] = []
+
+    class FailSeparator:
+        def separate(self, **_kwargs):
+            raise AssertionError("Separator must not run when skip_separation=True")
+
+    res = run_separation(
+        input_audio_path=src,
+        job_dir=tmp_path / "job",
+        separator=FailSeparator(),
+        progress_callback=progress.append,
+        skip_separation=True,
+    )
+    assert res.input_std_path.is_file()
+    assert list(res.stem_paths.keys()) == ["other"]
+    assert res.stem_paths["other"].is_file()
+    assert res.stem_paths["other"].stat().st_size == res.input_std_path.stat().st_size
+    assert progress == [1.0]
 
 
 def test_api_upload_validation_and_reprocess_and_export(tmp_path: Path):

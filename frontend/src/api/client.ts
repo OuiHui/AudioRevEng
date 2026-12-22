@@ -18,6 +18,7 @@ export interface JobSettings {
   min_velocity: number;
   min_duration_ms: number;
   split_point_midi: number;
+  skip_separation?: boolean;
 }
 
 export interface JobArtifacts {
@@ -115,11 +116,13 @@ export async function listJobs(limit = 15): Promise<JobRecord[]> {
 
 export async function createJob(
   file: File,
-  stems: PitchedStem[]
+  stems: PitchedStem[],
+  skipSeparation = false
 ): Promise<{ job_id: string; status: JobStatus }> {
   const form = new FormData();
   form.append('file', file);
-  form.append('stems', JSON.stringify(stems));
+  form.append('stems', JSON.stringify(skipSeparation ? ['other'] : stems));
+  form.append('skip_separation', String(skipSeparation));
 
   const res = await fetch(`${API_BASE}/jobs`, {
     method: 'POST',

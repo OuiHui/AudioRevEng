@@ -172,11 +172,15 @@ function App() {
     };
   }, [refreshRecentJobs]);
 
-  const handleUpload = async (file: File, stems: PitchedStem[]) => {
+  const handleUpload = async (
+    file: File,
+    stems: PitchedStem[],
+    skipSeparation: boolean
+  ) => {
     setGlobalError(null);
     setIsUploading(true);
     try {
-      const { job_id } = await createJob(file, stems);
+      const { job_id } = await createJob(file, stems, skipSeparation);
       const job = await getJob(job_id);
       setActiveJob(job);
       setXmlText(null);
@@ -584,7 +588,11 @@ function App() {
                     )}
                     <div className="min-w-0">
                       <p className="font-medium leading-tight">{step.label}</p>
-                      <p className="text-[11px] text-studio-muted">{step.detail}</p>
+                      <p className="text-[11px] text-studio-muted">
+                        {step.status === 'SEPARATING' && activeJob.settings?.skip_separation
+                          ? 'Skipped (solo / direct input)'
+                          : step.detail}
+                      </p>
                     </div>
                   </li>
                 );
