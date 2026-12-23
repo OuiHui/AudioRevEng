@@ -1,17 +1,17 @@
-"""Artifact storage abstraction supporting local filesystem and S3/R2-compatible buckets."""
+"""Artifact storage abstraction supporting local filesystem and MongoDB GridFS."""
 
 from __future__ import annotations
 
 import shutil
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import BinaryIO
+from typing import Any, BinaryIO
 
 from .config import settings
 
 
 class StorageBackend(ABC):
-    """Abstract storage interface so deployments can swap local disk for S3/R2."""
+    """Abstract storage interface so deployments can swap local disk for MongoDB GridFS."""
 
     @abstractmethod
     def job_dir(self, job_id: str) -> Path:
@@ -102,31 +102,121 @@ class LocalStorageBackend(StorageBackend):
         return None
 
 
-class S3StorageBackend(LocalStorageBackend):
-    """S3/Cloudflare R2-compatible storage backed by a local scratch cache for ML tools."""
+class MongoStorageBackend(LocalStorageBackend):
+    """MongoDB GridFS remote storage backed by a local scratch cache for ML tools."""
 
-    def __init__(self, root: Path, bucket: str, endpoint_url: str = "") -> None:
+    def __init__(
+        self,
+        root: Path,
+        mongo_uri: str = "mongodb://localhost:27017",
+        db_name: str = "song_to_notes",
+        bucket_name: str = "artifacts",
+        client: Any | None = None,
+        bucket: Any | None = None,
+    ) -> None:
         super().__init__(root)
-        self.bucket = bucket
-        self.endpoint_url = endpoint_url or None
+        self.mongo_uri = mongo_uri
+        self.db_name = db_name
+        self.bucket_name = bucket_name
+        self._client = client
+        self._bucket = bucket
 
-    def _client(self):
+    def _get_bucket(self):
+        if self._bucket is not None:
+            return self._bucket
+        if self._client is None:
+            try:
+                from pymongo import MongoClient  # type: ignore
+            except ImportError as exc:
+                raise RuntimeError("Install 'pymongo' to use STORAGE_BACKEND=mongo.") from exc
+            self._client = MongoClient(self.mongo_uri)
         try:
-            import boto3  # type: ignore
+            import gridfs  # type: ignore
         except ImportError as exc:
-            raise RuntimeError("Install 'boto3' to use STORAGE_BACKEND=s3.") from exc
-        kwargs = {"endpoint_url": self.endpoint_url} if self.endpoint_url else {}
-        return boto3.client("s3", **kwargs)
+            raise RuntimeError("Install 'pymongo' (with gridfs) to use STORAGE_BACKEND=mongo.") from exc
+        db = self._client[self.db_name]
+        self._bucket = gridfs.GridFSBucket(db, bucket_name=self.bucket_name)
+        return self._bucket
+
+    @staticmethod
+    def _remote_key(job_id: str, relative_path: str) -> str:
+        clean_rel = Path(relative_path).as_posix().lstrip("/")
+        return f"artifacts/{job_id}/{clean_rel}"
+
+    def _delete_remote_key(self, bucket: Any, key: str) -> None:
+        for doc in bucket.find({"filename": key}):
+            file_id = doc._id if hasattr(doc, "_id") else doc["_id"]
+            bucket.delete(file_id)
+
+    def _download_if_remote(self, job_id: str, relative_path: str, local_target: Path) -> bool:
+        bucket = self._get_bucket()
+        key = self._remote_key(job_id, relative_path)
+        cursor = list(bucket.find({"filename": key}))
+        if not cursor:
+            return False
+        local_target.parent.mkdir(parents=True, exist_ok=True)
+        with local_target.open("wb") as out:
+            bucket.download_to_stream_by_name(key, out)
+        return True
+
+    def resolve_local_path(self, job_id: str, relative_path: str) -> Path:
+        candidate = super().resolve_local_path(job_id, relative_path)
+        if not candidate.is_file():
+            self._download_if_remote(job_id, relative_path, candidate)
+        return candidate
+
+    def exists(self, job_id: str, relative_path: str) -> bool:
+        try:
+            candidate = super().resolve_local_path(job_id, relative_path)
+        except ValueError:
+            return False
+        if candidate.is_file():
+            return True
+        bucket = self._get_bucket()
+        key = self._remote_key(job_id, relative_path)
+        return len(list(bucket.find({"filename": key}))) > 0
+
+    def delete_artifact(self, job_id: str, relative_path: str) -> None:
+        super().delete_artifact(job_id, relative_path)
+        bucket = self._get_bucket()
+        self._delete_remote_key(bucket, self._remote_key(job_id, relative_path))
 
     def sync_to_remote(self, job_id: str) -> None:
-        if not self.bucket:
-            return
-        client = self._client()
+        bucket = self._get_bucket()
         jdir = self.job_dir(job_id)
         for file_path in jdir.rglob("*"):
-            if file_path.is_file():
-                key = f"artifacts/{job_id}/{file_path.relative_to(jdir).as_posix()}"
-                client.upload_file(str(file_path), self.bucket, key)
+            if not file_path.is_file():
+                continue
+            rel = file_path.relative_to(jdir).as_posix()
+            key = self._remote_key(job_id, rel)
+            self._delete_remote_key(bucket, key)
+            with file_path.open("rb") as src:
+                bucket.upload_from_stream(
+                    key,
+                    src,
+                    metadata={"job_id": job_id, "relative_path": rel},
+                )
+
+    def sync_from_remote(self, job_id: str) -> Path:
+        """Materialize all remote GridFS artifacts for `job_id` into the local scratch cache."""
+        bucket = self._get_bucket()
+        jdir = self.job_dir(job_id)
+        prefix = f"artifacts/{job_id}/"
+        for doc in bucket.find({"metadata.job_id": job_id}):
+            filename = doc.filename if hasattr(doc, "filename") else doc["filename"]
+            meta = getattr(doc, "metadata", None) or (doc.get("metadata") if isinstance(doc, dict) else {}) or {}
+            rel = meta.get("relative_path") or filename.removeprefix(prefix)
+            target = super().resolve_local_path(job_id, rel)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open("wb") as out:
+                bucket.download_to_stream_by_name(filename, out)
+        return jdir
+
+    def clear_remote_job(self, job_id: str) -> None:
+        bucket = self._get_bucket()
+        for doc in bucket.find({"metadata.job_id": job_id}):
+            file_id = doc._id if hasattr(doc, "_id") else doc["_id"]
+            bucket.delete(file_id)
 
 
 def _validate_job_id(job_id: str) -> str:
@@ -144,17 +234,20 @@ def _is_within(child: Path, parent: Path) -> bool:
 
 
 def get_storage() -> StorageBackend:
-    if settings.storage_backend == "s3":
-        return S3StorageBackend(
+    if settings.storage_backend in ("mongo", "mongodb"):
+        return MongoStorageBackend(
             root=settings.artifacts_dir,
-            bucket=settings.s3_bucket,
-            endpoint_url=settings.s3_endpoint_url,
+            mongo_uri=settings.mongo_uri,
+            db_name=settings.mongo_db,
+            bucket_name=settings.mongo_bucket,
         )
     return LocalStorageBackend(root=settings.artifacts_dir)
 
 
 def clear_job_artifacts(storage: StorageBackend, job_id: str) -> None:
     safe_id = _validate_job_id(job_id)
+    if isinstance(storage, MongoStorageBackend):
+        storage.clear_remote_job(safe_id)
     if isinstance(storage, LocalStorageBackend):
         jdir = (storage.root / safe_id).resolve()
         if _is_within(jdir, storage.root) and jdir.is_dir():

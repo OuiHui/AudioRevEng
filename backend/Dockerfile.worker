@@ -29,7 +29,7 @@ COPY pyproject.toml ./
 RUN python -m pip install --upgrade pip setuptools wheel \
     && python -m pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu121 \
     && python -m pip install onnxruntime-gpu \
-    && python -m pip install ".[postgres,s3]" \
+    && python -m pip install ".[postgres,mongo]" \
     && python -m pip install audio-separator basic-pitch \
     && python -m pip install "beat-this @ https://github.com/CPJKU/beat_this/archive/main.zip"
 

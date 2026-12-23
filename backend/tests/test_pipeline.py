@@ -616,8 +616,21 @@ def test_key_override_d_major_and_candidates(tmp_path: Path):
 def test_reproc_default_gymnopedie_passes_strict_benchmark(tmp_path: Path):
     import shutil
 
-    src_job = Path(__file__).resolve().parent.parent / "artifacts" / "21a19262-e236-41ed-b978-24dce724e741"
-    if not (src_job / "raw_events.json").is_file() or not (src_job / "beat_grid.json").is_file():
+    artifacts_root = Path(__file__).resolve().parent.parent / "artifacts"
+    candidate_ids = (
+        "21a19262-e236-41ed-b978-24dce724e741",
+        "3e2d9eb3-ac8c-4f5f-bb62-696b6faca802",
+    )
+    src_job = next(
+        (
+            artifacts_root / jid
+            for jid in candidate_ids
+            if (artifacts_root / jid / "raw_events.json").is_file()
+            and (artifacts_root / jid / "beat_grid.json").is_file()
+        ),
+        None,
+    )
+    if src_job is None:
         pytest.skip("Cached Gymnopedie No. 1 artifacts not present locally.")
 
     shutil.copy2(src_job / "raw_events.json", tmp_path / "raw_events.json")

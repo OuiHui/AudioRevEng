@@ -7,6 +7,6 @@
     "dev:frontend": "npm --prefix frontend run dev",
     "dev:backend": "python -m uvicorn app.main:app --app-dir backend --reload --host 127.0.0.1 --port 8000",
     "build": "npm --prefix frontend run build",
-    "test": "python -m pytest backend/tests/test_pipeline.py -v"
+    "test": "python -m pytest backend/tests -v"
   }
 }

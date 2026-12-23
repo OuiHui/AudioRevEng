@@ -25,6 +25,14 @@ services:
       timeout: 3s
       retries: 5
 
+  mongo:
+    image: mongo:7
+    profiles: ["mongo"]
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongodata:/data/db
+
   api:
     build:
       context: ./backend
@@ -34,6 +42,8 @@ services:
       REDIS_URL: redis://redis:6379/0
       TASK_BACKEND: celery
       STORAGE_BACKEND: local
+      MONGO_URI: mongodb://mongo:27017
+      MONGO_DB: song_to_notes
       ARTIFACTS_DIR: /data/artifacts
       CORS_ORIGINS: http://localhost:5173,http://127.0.0.1:5173
     ports:
@@ -55,6 +65,8 @@ services:
       REDIS_URL: redis://redis:6379/0
       TASK_BACKEND: celery
       STORAGE_BACKEND: local
+      MONGO_URI: mongodb://mongo:27017
+      MONGO_DB: song_to_notes
       ARTIFACTS_DIR: /data/artifacts
     volumes:
       - artifacts:/data/artifacts
@@ -75,3 +87,4 @@ services:
 volumes:
   pgdata:
   artifacts:
+  mongodata:

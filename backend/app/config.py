@@ -38,8 +38,13 @@ class Settings:
     artifacts_dir: Path = field(
         default_factory=lambda: Path(os.getenv("ARTIFACTS_DIR", str(BASE_DIR / "artifacts"))).resolve()
     )
-    s3_bucket: str = field(default_factory=lambda: os.getenv("S3_BUCKET", ""))
-    s3_endpoint_url: str = field(default_factory=lambda: os.getenv("S3_ENDPOINT_URL", ""))
+    mongo_uri: str = field(
+        default_factory=lambda: os.getenv("MONGO_URI", "mongodb://localhost:27017")
+    )
+    mongo_db: str = field(default_factory=lambda: os.getenv("MONGO_DB", "song_to_notes"))
+    mongo_bucket: str = field(
+        default_factory=lambda: os.getenv("MONGO_BUCKET", "artifacts")
+    )
     cors_origins: list[str] = field(
         default_factory=lambda: _parse_origins(
             os.getenv(
