@@ -77,6 +77,8 @@ def standardize_audio(
             "-i",
             str(src),
             "-vn",
+            "-af",
+            "highpass=f=28",
             "-ac",
             str(STANDARD_CHANNELS),
             "-ar",

@@ -18,6 +18,7 @@ export interface JobSettings {
   min_velocity: number;
   min_duration_ms: number;
   split_point_midi: number;
+  key_override?: string | null;
   skip_separation?: boolean;
 }
 
@@ -41,6 +42,7 @@ export interface JobRecord {
   duration_sec: number | null;
   detected_bpm: number | null;
   detected_key: string | null;
+  key_candidates?: string[];
   time_signature: string | null;
   settings: JobSettings;
   artifacts: JobArtifacts;
@@ -74,6 +76,7 @@ export interface ReprocessParams {
   min_duration_ms: number;
   split_point_midi: number;
   stems?: PitchedStem[];
+  key_override?: string | null;
 }
 
 export interface Capabilities {

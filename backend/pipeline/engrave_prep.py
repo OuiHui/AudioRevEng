@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import logging
 import math
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
 
@@ -23,6 +24,7 @@ class EngravePrepResult:
     bpm: float
     total_measures: int
     score: object
+    key_candidates: list[str] = field(default_factory=list)
 
 
 def _collapse_same_offset_chords(raw_part):
@@ -112,30 +114,102 @@ def enforce_monophonic_vocals(vocal_part):
     return mono
 
 
-def split_grand_staff(other_part, split_point_midi: int = DEFAULT_SPLIT_POINT_MIDI):
-    """Split `other` into Treble (>= split_point_midi) and Bass (< split_point_midi) PartStaff objects."""
+def split_grand_staff(
+    other_part,
+    split_point_midi: int = DEFAULT_SPLIT_POINT_MIDI,
+    chord_cohesion: bool = True,
+    hysteresis_semitones: int = 4,
+    max_chord_span: int = 12,
+):
+    """Split `other` into Treble and Bass PartStaff objects with chord-cohesion hysteresis.
+
+    Notes strictly beyond `split_point_midi ± hysteresis_semitones` go directly to their
+    natural hand. Boundary notes (e.g. B3=59 or A3=57 inside a right-hand accompaniment
+    chord `[B3, D4, F#4]` or `[A3, C#4, F#4]` over a sustained bass pedal) stay unified
+    with their cohesive chord (`span <= max_chord_span`) instead of slicing across staves.
+    """
     from music21 import note, stream  # type: ignore
+
+    raw_notes: list[tuple[Fraction, Fraction, int, int]] = []
+    for elem in other_part.recurse().notes:
+        off = _to_exact_ql(max(0.0, float(elem.offset)))
+        dur = _to_exact_ql(float(elem.quarterLength))
+        if dur <= 0:
+            continue
+        vel = int(elem.volume.velocity) if elem.volume and elem.volume.velocity is not None else 90
+        pitches = [int(p.midi) for p in elem.pitches] if elem.isChord else [int(elem.pitch.midi)]
+        for pitch_midi in pitches:
+            raw_notes.append((off, dur, pitch_midi, vel))
+
+    by_offset: dict[Fraction, list[tuple[Fraction, int, int]]] = {}
+    for off, dur, pitch_midi, vel in raw_notes:
+        by_offset.setdefault(off, []).append((dur, pitch_midi, vel))
 
     treble = stream.PartStaff(id="other_treble")
     treble.partName = "Other"
     bass = stream.PartStaff(id="other_bass")
     bass.partName = "Other"
 
-    for elem in other_part.recurse().notes:
-        off = _safe_ql(max(0.0, float(elem.offset)))
-        dur = _safe_ql(float(elem.quarterLength))
-        if dur <= 0:
-            continue
-        vel = int(elem.volume.velocity) if elem.volume and elem.volume.velocity is not None else 90
-        pitches = [p.midi for p in elem.pitches] if elem.isChord else [int(elem.pitch.midi)]
-        for pitch_midi in pitches:
+    # Track the furthest end offset of firmly-LH sustained notes (< split - hysteresis).
+    lh_sustain_end = Fraction(0)
+    low_edge = split_point_midi - hysteresis_semitones
+    high_edge = split_point_midi + hysteresis_semitones
+
+    for off in sorted(by_offset.keys()):
+        items = by_offset[off]
+        lh_bass_active = lh_sustain_end > off
+
+        assignments: dict[int, bool] = {}  # pitch_midi -> True for treble, False for bass
+        all_pitches = sorted({p for _d, p, _v in items})
+        boundary = [p for p in all_pitches if low_edge <= p <= high_edge]
+
+        for p in all_pitches:
+            assignments[p] = p >= split_point_midi
+
+        if chord_cohesion and boundary and len(all_pitches) >= 2:
+            # Build the tightest cohesive chord containing the boundary pitches without
+            # dragging in distant bass pedals or high melody lines.
+            cohort = list(boundary)
+            for p in sorted(all_pitches):
+                if p in cohort:
+                    continue
+                if p < low_edge:
+                    continue  # Never drag genuine bass notes (< low_edge) upward.
+                new_span = max(cohort + [p]) - min(cohort + [p])
+                if new_span <= max_chord_span:
+                    cohort.append(p)
+
+            if len(cohort) >= 2 and (max(cohort) - min(cohort)) <= max_chord_span:
+                cohort_sorted = sorted(cohort)
+                mid = len(cohort_sorted) // 2
+                if len(cohort_sorted) % 2 == 1:
+                    median_pitch = float(cohort_sorted[mid])
+                else:
+                    median_pitch = 0.5 * (cohort_sorted[mid - 1] + cohort_sorted[mid])
+
+                # Keep cohesive boundary chord together on its median hand, or move to RH
+                # if a sustained LH bass pedal is already ringing underneath.
+                if lh_bass_active and max(cohort_sorted) >= split_point_midi:
+                    send_treble = True
+                elif median_pitch >= split_point_midi:
+                    send_treble = True
+                else:
+                    send_treble = False
+                for p in boundary:
+                    assignments[p] = send_treble
+
+        for dur, pitch_midi, vel in items:
             n = note.Note(pitch_midi)
             n.quarterLength = dur
             n.volume.velocity = vel
-            if pitch_midi >= split_point_midi:
+            if assignments[pitch_midi]:
                 treble.insert(off, n)
             else:
                 bass.insert(off, n)
+                if pitch_midi < low_edge:
+                    end_off = off + dur
+                    if end_off > lh_sustain_end:
+                        lh_sustain_end = end_off
 
     treble = _collapse_same_offset_chords_as_partstaff(treble)
     bass = _collapse_same_offset_chords_as_partstaff(bass)
@@ -178,8 +252,34 @@ def _collapse_same_offset_chords_as_partstaff(part_staff):
     return grouped
 
 
-def _detect_global_key(parts: list):
-    """Estimate key signature across all pitched parts, defaulting to C major if too sparse."""
+_KEY_OVERRIDE_RE = re.compile(r"^\s*([A-Ga-g])([#b\-]?)\s*(?:(major|minor|maj|min))?\s*$", re.IGNORECASE)
+
+
+def _format_key_label(key_obj) -> str:
+    tonic = key_obj.tonic.name.replace("-", "b")
+    return f"{tonic} {key_obj.mode}"
+
+
+def parse_key_override(key_str: str):
+    """Parse a user key override like `'D major'`, `'B minor'`, or `'Bb major'`."""
+    from music21 import key  # type: ignore
+
+    match = _KEY_OVERRIDE_RE.match(key_str or "")
+    if not match:
+        raise ValueError(
+            f"Invalid key_override '{key_str}'. Expected format like 'D major' or 'B minor'."
+        )
+    step = match.group(1).upper()
+    acc = match.group(2).replace("b", "-")
+    raw_mode = (match.group(3) or "major").lower()
+    mode = "minor" if raw_mode in ("minor", "min") else "major"
+    tonic = f"{step}{acc}"
+    k = key.Key(tonic, mode)
+    return k, _format_key_label(k)
+
+
+def _detect_global_key(parts: list, key_override: str | None = None):
+    """Estimate key signature (returning top 3 candidates), honoring `key_override` if set."""
     from music21 import key, stream  # type: ignore
 
     analysis_score = stream.Score()
@@ -188,20 +288,35 @@ def _detect_global_key(parts: list):
         note_count += sum(1 for _ in part.recurse().notes)
         analysis_score.insert(0.0, part)
 
-    if note_count < 3:
-        k = key.Key("C")
-        return k, "C major"
+    candidates: list[str] = []
+    if note_count >= 3:
+        try:
+            estimated = analysis_score.analyze("key")
+            if estimated is None:
+                raise ValueError("music21 returned None for key analysis")
+            primary_label = _format_key_label(estimated)
+            candidates.append(primary_label)
+            for alt in getattr(estimated, "alternateInterpretations", []) or []:
+                alt_label = _format_key_label(alt)
+                if alt_label not in candidates:
+                    candidates.append(alt_label)
+                if len(candidates) >= 3:
+                    break
+            detected_obj, detected_label = estimated, primary_label
+        except Exception as exc:
+            logger.warning("Key analysis failed (%s); falling back to C major", exc)
+            detected_obj = key.Key("C")
+            detected_label = "C major"
+            candidates = ["C major"]
+    else:
+        detected_obj = key.Key("C")
+        detected_label = "C major"
+        candidates = ["C major"]
 
-    try:
-        estimated = analysis_score.analyze("key")
-        if estimated is None:
-            raise ValueError("music21 returned None for key analysis")
-        label = f"{estimated.tonic.name.replace('-', 'b')} {estimated.mode}"
-        return estimated, label
-    except Exception as exc:
-        logger.warning("Key analysis failed (%s); falling back to C major", exc)
-        k = key.Key("C")
-        return k, "C major"
+    if key_override and key_override.strip():
+        override_obj, override_label = parse_key_override(key_override)
+        return override_obj, override_label, candidates
+    return detected_obj, detected_label, candidates
 
 
 def _apply_enharmonic_spelling(part, detected_key) -> None:
@@ -632,8 +747,49 @@ def _format_part(
             except Exception as exc:
                 logger.debug("makeBeams skipped on '%s' m.%s: %s", raw_part.id, m.number, exc)
 
-    # Recompute accidentals cleanly (adds real cancellations/sharps/flats only where needed).
-    measured.makeAccidentals(overrideStatus=True, inPlace=True)
+    # Recompute accidentals cleanly without redundant in-measure or cross-octave repeats.
+    measured.makeAccidentals(
+        inPlace=True,
+        overrideStatus=True,
+        cautionaryNotImmediateRepeat=False,
+        cautionaryPitchClass=False,
+    )
+
+    # Lightweight per-(measure, voice) dedup pass: hide repeated accidental signs that match
+    # the active alteration in the same voice unless cancelling a chromatic clash from another voice.
+    _SHARP_ORDER = ("F", "C", "G", "D", "A", "E", "B")
+    _FLAT_ORDER = ("B", "E", "A", "D", "G", "C", "F")
+    key_alters: dict[str, int] = {s: 0 for s in ("C", "D", "E", "F", "G", "A", "B")}
+    if key_obj.sharps > 0:
+        for step in _SHARP_ORDER[: min(key_obj.sharps, 7)]:
+            key_alters[step] = 1
+    elif key_obj.sharps < 0:
+        for step in _FLAT_ORDER[: min(-key_obj.sharps, 7)]:
+            key_alters[step] = -1
+
+    for m in measured.getElementsByClass(stream.Measure):
+        voices = list(m.getElementsByClass(stream.Voice))
+        targets = voices if voices else [m]
+        # Track all alterations seen across other voices at each (step, octave) in this measure.
+        all_voice_alters: dict[tuple[str, int], set[int]] = {}
+        for tgt in targets:
+            for el in tgt.notes:
+                for p in (el.pitches if el.isChord else (el.pitch,)):
+                    alt = int(round(p.alter))
+                    all_voice_alters.setdefault((p.step, p.octave), set()).add(alt)
+
+        for tgt in targets:
+            active_alters: dict[tuple[str, int], int] = {}
+            for el in tgt.notes:
+                for p in (el.pitches if el.isChord else (el.pitch,)):
+                    state_key = (p.step, p.octave)
+                    alt = int(round(p.alter))
+                    prior = active_alters.get(state_key, key_alters.get(p.step, 0))
+                    cross_voice_clash = len(all_voice_alters.get(state_key, set())) > 1
+                    if p.accidental is not None and p.accidental.displayStatus:
+                        if alt == prior and not cross_voice_clash:
+                            p.accidental.displayStatus = False
+                    active_alters[state_key] = alt
 
     return measured
 
@@ -674,6 +830,7 @@ def prepare_score_and_sync_map(
     job_dir: str | Path,
     split_point_midi: int = DEFAULT_SPLIT_POINT_MIDI,
     title: str = "Song-to-Notes Transcription",
+    key_override: str | None = None,
 ) -> EngravePrepResult:
     """Execute Stage 4: build structured MusicXML score and sync_map.json."""
     from music21 import clef, instrument, layout, metadata, meter, stream  # type: ignore
@@ -696,7 +853,9 @@ def prepare_score_and_sync_map(
         for p in (vocals_clean, other_treble_raw, other_bass_raw, bass_clean)
         if sum(1 for _ in p.recurse().notes) > 0
     ]
-    detected_key, key_label = _detect_global_key(non_empty_parts)
+    detected_key, key_label, key_candidates = _detect_global_key(
+        non_empty_parts, key_override=key_override
+    )
 
     has_vocals = sum(1 for _ in vocals_clean.recurse().notes) > 0
     has_bass = sum(1 for _ in bass_clean.recurse().notes) > 0
@@ -817,4 +976,5 @@ def prepare_score_and_sync_map(
         bpm=beat_grid.bpm,
         total_measures=total_measures,
         score=score,
+        key_candidates=key_candidates,
     )

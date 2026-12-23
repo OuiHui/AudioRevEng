@@ -60,6 +60,7 @@ class JobSettingsSchema(BaseModel):
     min_velocity: float = Field(default=0.25, ge=0.05, le=0.95)
     min_duration_ms: float = Field(default=50.0, ge=20.0, le=300.0)
     split_point_midi: int = Field(default=60, ge=36, le=84)
+    key_override: str | None = None
     skip_separation: bool = False
 
 
@@ -69,6 +70,15 @@ class ReprocessRequest(BaseModel):
     min_duration_ms: float = Field(default=50.0, ge=30.0, le=150.0)
     split_point_midi: int = Field(default=60, ge=48, le=72)
     stems: list[Literal["vocals", "bass", "other"]] | None = None
+    key_override: str | None = None
+
+    @field_validator("key_override")
+    @classmethod
+    def _normalize_key_override(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
 
     @field_validator("stems")
     @classmethod
@@ -123,6 +133,7 @@ class JobResponse(BaseModel):
     duration_sec: float | None = None
     detected_bpm: float | None = None
     detected_key: str | None = None
+    key_candidates: list[str] = Field(default_factory=list)
     time_signature: str | None = None
     settings: dict[str, Any]
     artifacts: JobArtifactsUrls

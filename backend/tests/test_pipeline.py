@@ -501,3 +501,142 @@ def test_polyphonic_grand_staff_has_no_overflow_or_bad_tuplets_or_spurious_natur
     assert report["passed"] is True
     # Only the Piano grand staff should be emitted (no empty Vocals / Bass staves).
     assert len(report["parts"]) == 2
+
+
+def test_regularize_beat_grid_fills_gap_and_tail_and_drops_spikes():
+    from pipeline.quantize import regularize_beat_grid
+
+    # Regular 0.88s beats (~68 BPM in 3/4) with:
+    # - a 6-second internal gap (between 10.56 and 16.56)
+    # - a spurious 0.08s double-trigger spike near the tail
+    # - a 4-second overhang past the final beat (target_end_sec=25.0)
+    beats = [round(0.88 * i, 4) for i in range(13)]  # 0.00 .. 10.56
+    beats.extend([16.56, 17.44, 18.32, 19.20, 20.08, 20.16])  # 6s gap + 0.08s spike
+    downbeats = [beats[0], beats[3], beats[6], beats[9]]
+
+    repaired, rep_dbs = regularize_beat_grid(
+        beats_sec=beats,
+        downbeats_sec=downbeats,
+        target_end_sec=25.0,
+        beats_per_bar=3,
+    )
+    import numpy as np
+
+    ibis = np.diff(np.asarray(repaired, dtype=np.float64))
+    assert float(ibis.min()) >= 0.44, f"Spike was not removed: min IBI={ibis.min()}"
+    assert float(ibis.max()) <= 1.65 * 0.88, f"Internal gap remained: max IBI={ibis.max()}"
+    assert repaired[-1] >= 25.0, f"Tail did not cover target_end_sec: last={repaired[-1]}"
+    assert len(rep_dbs) >= 8
+    # Phase stays cleanly 3 beats per bar across the repaired grid.
+    db_indices = [repaired.index(d) for d in rep_dbs]
+    assert all((b - a) == 3 for a, b in zip(db_indices, db_indices[1:]))
+
+
+def test_pre_beat_rumble_dropped_instead_of_clamped():
+    beat_grid = build_beat_grid(
+        [round(2.22 + 0.88 * i, 4) for i in range(12)],
+        [round(2.22 + 0.88 * i, 4) for i in range(0, 12, 3)],
+    )
+    raw = RawEvents(
+        job_id="prebeat-test",
+        stems={
+            "vocals": [],
+            "bass": [],
+            "other": [
+                # Isolated sub-bass pedal thump at 0.23s (F1 = MIDI 29, -2.26 beats)
+                NoteEvent(pitch_midi=29, start_sec=0.23, end_sec=1.64, amplitude=0.44),
+                # Real m.1 beat-1 attack arriving 10ms early (-0.01 beats) -> must snap to 0.0
+                NoteEvent(pitch_midi=43, start_sec=2.21, end_sec=4.54, amplitude=0.71),
+                NoteEvent(pitch_midi=59, start_sec=3.07, end_sec=4.51, amplitude=0.65),
+            ],
+        },
+    )
+    parts = quantize_events_to_parts(raw, beat_grid, ["other"], "1/8", 0.25, 50.0)
+    pitches = [int(n.pitch.midi) for n in parts["other"].recurse().notes]
+    assert 29 not in pitches, "Isolated pre-beat F1 rumble should be dropped"
+    assert 43 in pitches and 59 in pitches
+    g2 = [n for n in parts["other"].recurse().notes if int(n.pitch.midi) == 43][0]
+    assert math.isclose(float(g2.offset), 0.0, abs_tol=1e-6)
+
+
+def test_chord_cohesion_keeps_accompaniment_chord_unified():
+    from music21 import note, stream
+
+    other = stream.Part(id="other")
+    # m.1: G2 bass pedal (3q) + beat-2 chord [B3(59), D4(62), F#4(66)] (2q)
+    other.insert(0.0, note.Note(43, quarterLength=3.0))
+    for p in (59, 62, 66):
+        other.insert(1.0, note.Note(p, quarterLength=2.0))
+    # m.2: D2 bass pedal (3q) + beat-2 chord [A3(57), C#4(61), F#4(66)] (2q)
+    other.insert(3.0, note.Note(38, quarterLength=3.0))
+    for p in (57, 61, 66):
+        other.insert(4.0, note.Note(p, quarterLength=2.0))
+
+    rh, lh = split_grand_staff(other, split_point_midi=60)
+    rh_m1 = sorted(p.midi for el in rh.recurse().notes if float(el.offset) == 1.0 for p in (el.pitches if el.isChord else [el.pitch]))
+    rh_m2 = sorted(p.midi for el in rh.recurse().notes if float(el.offset) == 4.0 for p in (el.pitches if el.isChord else [el.pitch]))
+    lh_all = sorted(p.midi for el in lh.recurse().notes for p in (el.pitches if el.isChord else [el.pitch]))
+    assert rh_m1 == [59, 62, 66]
+    assert rh_m2 == [57, 61, 66]
+    assert lh_all == [38, 43]
+
+
+def test_key_override_d_major_and_candidates(tmp_path: Path):
+    import xml.etree.ElementTree as ET
+
+    beats_sec = [round(0.5 + 0.88 * i, 4) for i in range(12)]
+    beat_grid = build_beat_grid(beats_sec, beats_sec[::3])
+    other: list[NoteEvent] = []
+    for bar in range(4):
+        t0 = beats_sec[bar * 3]
+        if bar % 2 == 0:
+            other.append(NoteEvent(pitch_midi=43, start_sec=t0, end_sec=t0 + 2.5, amplitude=0.72))
+            for p in (59, 62, 66):
+                other.append(NoteEvent(pitch_midi=p, start_sec=t0 + 0.88, end_sec=t0 + 2.5, amplitude=0.62))
+        else:
+            other.append(NoteEvent(pitch_midi=38, start_sec=t0, end_sec=t0 + 2.5, amplitude=0.72))
+            for p in (57, 61, 66):
+                other.append(NoteEvent(pitch_midi=p, start_sec=t0 + 0.88, end_sec=t0 + 2.5, amplitude=0.62))
+    raw = RawEvents(job_id="key-test", stems={"vocals": [], "bass": [], "other": other})
+    parts = quantize_events_to_parts(raw, beat_grid, ["other"], "1/8", 0.25, 50.0)
+    res = prepare_score_and_sync_map(
+        parts, beat_grid, tmp_path, split_point_midi=60, title="Key Test", key_override="D major"
+    )
+    assert res.detected_key == "D major"
+    assert len(res.key_candidates) >= 1
+
+    root = ET.parse(str(res.musicxml_path)).getroot()
+    fifths = [el.text for el in root.findall(".//key/fifths")]
+    assert fifths and all(f == "2" for f in fifths)
+    # In D major, C# and F# belong to the key signature and need no sharp accidentals.
+    sharps = [el.text for el in root.findall(".//note/accidental") if el.text == "sharp"]
+    assert sharps == []
+
+
+def test_reproc_default_gymnopedie_passes_strict_benchmark(tmp_path: Path):
+    import shutil
+
+    src_job = Path(__file__).resolve().parent.parent / "artifacts" / "21a19262-e236-41ed-b978-24dce724e741"
+    if not (src_job / "raw_events.json").is_file() or not (src_job / "beat_grid.json").is_file():
+        pytest.skip("Cached Gymnopedie No. 1 artifacts not present locally.")
+
+    shutil.copy2(src_job / "raw_events.json", tmp_path / "raw_events.json")
+    shutil.copy2(src_job / "beat_grid.json", tmp_path / "beat_grid.json")
+    if (src_job / "stems").is_dir():
+        shutil.copytree(src_job / "stems", tmp_path / "stems")
+
+    summary = run_reprocess(
+        job_dir=tmp_path,
+        settings=PipelineSettings(
+            stems=["vocals", "bass", "other"],
+            quantize_grid="1/16_triplets",
+            min_velocity=0.25,
+            min_duration_ms=50.0,
+            split_point_midi=60,
+        ),
+        title="Gymnopedie Default Regression",
+    )
+    assert summary["silent_stems"] == ["vocals", "bass"]
+    report = evaluate_musicxml(Path(summary["musicxml"]), expected_active_stems=["other"])
+    assert report["passed"] is True, report
+    assert report["xml_audit"]["spurious_natural_count"] == 0

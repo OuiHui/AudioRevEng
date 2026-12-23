@@ -110,12 +110,132 @@ def infer_bpm_and_meter(
     return round(bpm, 2), meter_map.get(median_count, "4/4")
 
 
+def regularize_beat_grid(
+    beats_sec: list[float],
+    downbeats_sec: list[float],
+    target_end_sec: float = 0.0,
+    beats_per_bar: int = 4,
+    gap_factor: float = 1.65,
+) -> tuple[list[float], list[float]]:
+    """Repair dropped beats, double-triggers, and short tails in a tracked beat grid.
+
+    - Removes spurious sub-half-beat double triggers (e.g. `0.08s` or `0.32s` spikes).
+    - Linearly subdivides internal gaps wider than `gap_factor * local_ibi`.
+    - Extrapolates tail beats out to `target_end_sec` using the median tail IBI.
+    - Rebuilds phase-aligned downbeats across the repaired beat sequence.
+    """
+    clean_beats = sorted(float(b) for b in beats_sec if math.isfinite(b) and b >= 0.0)
+    if len(clean_beats) < 3:
+        return clean_beats, sorted(float(d) for d in downbeats_sec if math.isfinite(d) and d >= 0.0)
+
+    raw_ibis = np.diff(np.asarray(clean_beats, dtype=np.float64))
+    pos_ibis = raw_ibis[raw_ibis > 1e-3]
+    if pos_ibis.size == 0:
+        return clean_beats, sorted(float(d) for d in downbeats_sec if math.isfinite(d) and d >= 0.0)
+
+    global_ibi = float(np.median(pos_ibis))
+    if global_ibi <= 1e-3:
+        return clean_beats, sorted(float(d) for d in downbeats_sec if math.isfinite(d) and d >= 0.0)
+
+    # 0. Drop spurious sub-half-beat double triggers (e.g. tail 0.08s / 0.32s glitches).
+    deduped = [clean_beats[0]]
+    for t in clean_beats[1:]:
+        if (t - deduped[-1]) >= 0.5 * global_ibi:
+            deduped.append(t)
+
+    if len(deduped) < 3:
+        return deduped, sorted(float(d) for d in downbeats_sec if math.isfinite(d) and d >= 0.0)
+
+    ibis = np.diff(np.asarray(deduped, dtype=np.float64))
+    valid_ibis = ibis[(ibis > 0.5 * global_ibi) & (ibis < 1.5 * global_ibi)]
+    fallback_ibi = float(np.median(valid_ibis)) if valid_ibis.size else global_ibi
+
+    clean_downbeats = sorted(float(d) for d in downbeats_sec if math.isfinite(d) and d >= 0.0)
+    bar_beats = max(2, int(beats_per_bar))
+    db_tol = 0.25 * global_ibi
+
+    def _is_downbeat(t: float) -> bool:
+        return any(abs(t - d) <= db_tol for d in clean_downbeats)
+
+    # 1. Fill internal gaps using local median IBI, preserving known downbeat phase across fermatas.
+    repaired = [deduped[0]]
+    for i in range(1, len(deduped)):
+        dt = deduped[i] - deduped[i - 1]
+        window = ibis[max(0, i - 8) : min(len(ibis), i + 8)]
+        good = window[(window > 0.5 * global_ibi) & (window < 1.5 * global_ibi)]
+        local_ibi = float(np.median(good)) if good.size else fallback_ibi
+
+        if dt > gap_factor * local_ibi:
+            raw_steps = dt / local_ibi
+            if _is_downbeat(deduped[i - 1]) and _is_downbeat(deduped[i]):
+                # Snap downbeat-to-downbeat gaps (e.g. fermatas) to whole bars so post-gap phase stays locked.
+                n_bars = max(1, int(round(raw_steps / bar_beats)))
+                n_steps = n_bars * bar_beats
+            else:
+                n_steps = max(2, int(round(raw_steps)))
+            for s in range(1, n_steps):
+                repaired.append(deduped[i - 1] + dt * (s / n_steps))
+        repaired.append(deduped[i])
+
+    # 2. Extrapolate tail beyond last beat to cover final notes.
+    tail_ibis = np.diff(np.asarray(repaired[-9:], dtype=np.float64))
+    tail_good = tail_ibis[(tail_ibis > 0.5 * global_ibi) & (tail_ibis < 1.5 * global_ibi)]
+    tail_ibi = float(np.median(tail_good)) if tail_good.size else fallback_ibi
+
+    if math.isfinite(target_end_sec) and target_end_sec > repaired[-1]:
+        max_extra = 200
+        added = 0
+        while repaired[-1] < target_end_sec and added < max_extra:
+            repaired.append(repaired[-1] + tail_ibi)
+            added += 1
+
+    # 3. Rebuild phase-aligned downbeats consistently when gaps/tail crossed barlines.
+    if clean_downbeats:
+        repaired_arr = np.asarray(repaired, dtype=np.float64)
+        anchor_idx = int(np.argmin(np.abs(repaired_arr - clean_downbeats[0]))) % bar_beats
+    else:
+        anchor_idx = 0
+
+    repaired_downbeats = [
+        round(t, 6)
+        for idx, t in enumerate(repaired)
+        if idx >= anchor_idx and (idx - anchor_idx) % bar_beats == 0
+    ]
+    return [round(t, 6) for t in repaired], repaired_downbeats
+
+
+def regularize_beat_grid_obj(beat_grid: BeatGrid, target_end_sec: float = 0.0) -> BeatGrid:
+    """Return a repaired copy of `beat_grid` covering at least `target_end_sec`."""
+    try:
+        beats_per_bar = int(beat_grid.time_signature.split("/")[0])
+    except Exception:
+        beats_per_bar = 4
+    # In compound meters like 6/8 beat_this outputs dotted-quarter or eighth beats;
+    # keep the inferred beat count intact unless it's clearly outside 2..7.
+    if beats_per_bar < 2 or beats_per_bar > 7:
+        beats_per_bar = 4
+
+    repaired_beats, repaired_downbeats = regularize_beat_grid(
+        beats_sec=beat_grid.beats_sec,
+        downbeats_sec=beat_grid.downbeats_sec,
+        target_end_sec=target_end_sec,
+        beats_per_bar=beats_per_bar,
+    )
+    bpm, time_sig = infer_bpm_and_meter(repaired_beats, repaired_downbeats)
+    return BeatGrid(
+        bpm=bpm,
+        time_signature=time_sig if time_sig else beat_grid.time_signature,
+        beats_sec=repaired_beats,
+        downbeats_sec=repaired_downbeats,
+    )
+
+
 def build_beat_grid(
     beats_sec: list[float],
     downbeats_sec: list[float],
     fallback_duration_sec: float = 0.0,
 ) -> BeatGrid:
-    """Validate and construct a BeatGrid, synthesizing a uniform 120 BPM grid if tracking returns <2 beats."""
+    """Validate, regularize, and construct a BeatGrid (120 BPM fallback if <2 beats)."""
     clean_beats = sorted(float(b) for b in beats_sec if math.isfinite(b) and b >= 0.0)
     clean_downbeats = sorted(float(d) for d in downbeats_sec if math.isfinite(d) and d >= 0.0)
 
@@ -131,11 +251,23 @@ def build_beat_grid(
         beats_per_bar = int(time_sig.split("/")[0])
         clean_downbeats = clean_beats[::beats_per_bar]
 
+    try:
+        beats_per_bar = int(time_sig.split("/")[0])
+    except Exception:
+        beats_per_bar = 4
+
+    repaired_beats, repaired_downbeats = regularize_beat_grid(
+        beats_sec=clean_beats,
+        downbeats_sec=clean_downbeats,
+        target_end_sec=fallback_duration_sec,
+        beats_per_bar=beats_per_bar,
+    )
+    bpm, time_sig = infer_bpm_and_meter(repaired_beats, repaired_downbeats)
     return BeatGrid(
         bpm=bpm,
         time_signature=time_sig,
-        beats_sec=clean_beats,
-        downbeats_sec=clean_downbeats,
+        beats_sec=repaired_beats,
+        downbeats_sec=repaired_downbeats,
     )
 
 
@@ -295,16 +427,51 @@ def _quantize_stem_to_part(
     if not filtered:
         return part
 
-    # First pass: warp all events into continuous quarter-note beats.
+    # First pass: warp all events into continuous quarter-note beats, dropping isolated
+    # pre-beat rumble/thumps (e.g. pedal noise at 0.23s) instead of clamping to m.1 beat 1.
+    pre_beat_candidates = [
+        ev
+        for ev in filtered
+        if time_to_beat(ev.start_sec, beat_grid.beats_sec) < -0.25
+    ]
+    # Keep pre-beat notes only when they form a genuine pickup cluster above sub-bass register.
+    pickup_cluster = [
+        ev
+        for ev in pre_beat_candidates
+        if ev.pitch_midi >= 36 and ev.amplitude >= max(min_velocity, 0.45)
+    ]
+    allow_pickup = len(pickup_cluster) >= 2
+    pickup_shift_beats = 0.0
+    if allow_pickup:
+        earliest = min(time_to_beat(ev.start_sec, beat_grid.beats_sec) for ev in pickup_cluster)
+        pickup_shift_beats = max(0.0, math.ceil(-earliest))
+
     warped: list[tuple[float, float, int, int]] = []
     onsets_by_beat: dict[int, list[float]] = {}
     for ev in filtered:
-        start_b = max(0.0, time_to_beat(ev.start_sec, beat_grid.beats_sec))
-        end_b = max(start_b + 1e-3, time_to_beat(ev.end_sec, beat_grid.beats_sec))
+        raw_start_b = time_to_beat(ev.start_sec, beat_grid.beats_sec)
+        raw_end_b = time_to_beat(ev.end_sec, beat_grid.beats_sec)
+
+        if raw_start_b < -0.25:
+            if not allow_pickup or ev.pitch_midi < 36 or ev.amplitude < max(min_velocity, 0.45):
+                continue
+            start_b = max(0.0, raw_start_b + pickup_shift_beats)
+            end_b = max(start_b + 1e-3, raw_end_b + pickup_shift_beats)
+        elif raw_start_b < 0.0:
+            # Slightly early human attack on beat 1 -> snap cleanly to 0.0.
+            start_b = pickup_shift_beats
+            end_b = max(start_b + 1e-3, raw_end_b + pickup_shift_beats)
+        else:
+            start_b = raw_start_b + pickup_shift_beats
+            end_b = max(start_b + 1e-3, raw_end_b + pickup_shift_beats)
+
         velocity = int(max(1, min(127, round(ev.amplitude * 127))))
         warped.append((start_b, end_b, int(ev.pitch_midi), velocity))
         beat_idx = int(math.floor(start_b))
         onsets_by_beat.setdefault(beat_idx, []).append(start_b - beat_idx)
+
+    if not warped:
+        return part
 
     # Second pass: select one divisor per beat (binary vs triplet) for clean rhythms.
     beat_divisor: dict[int, int] = {

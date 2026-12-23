@@ -143,6 +143,7 @@ def _serialize_job(job: Job, reprocess_elapsed_ms: float | None = None) -> JobRe
         duration_sec=job.duration_sec,
         detected_bpm=job.detected_bpm,
         detected_key=job.detected_key,
+        key_candidates=list(artifacts_raw.get("key_candidates") or []),
         time_signature=job.time_signature,
         settings=job.settings_json or {},
         artifacts=artifacts,
@@ -365,7 +366,9 @@ def reprocess_job(
         raise HTTPException(status_code=404, detail="Job not found.")
 
     try:
-        summary = execute_reprocess_score(job_id, payload.model_dump())
+        summary = execute_reprocess_score(job_id, payload.model_dump(exclude_unset=True))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except FileNotFoundError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception as exc:

@@ -23,7 +23,7 @@ from .common import (
 )
 from .engrave_prep import prepare_score_and_sync_map
 from .export import export_midi, export_pdf
-from .quantize import quantize_events_to_parts, run_beat_tracking
+from .quantize import quantize_events_to_parts, regularize_beat_grid_obj, run_beat_tracking
 from .separate import run_separation
 from .transcribe import run_transcription
 
@@ -57,6 +57,18 @@ def run_reprocess(
             active_stems,
         )
 
+    max_event_end = max(
+        (
+            ev.end_sec
+            for stem in active_stems
+            for ev in raw_events.stems.get(stem, [])
+            if ev.amplitude >= settings.min_velocity
+            and (ev.end_sec - ev.start_sec) * 1000.0 >= settings.min_duration_ms
+        ),
+        default=0.0,
+    )
+    beat_grid = regularize_beat_grid_obj(beat_grid, target_end_sec=max_event_end)
+
     quantized_parts = quantize_events_to_parts(
         raw_events=raw_events,
         beat_grid=beat_grid,
@@ -71,6 +83,7 @@ def run_reprocess(
         job_dir=out_dir,
         split_point_midi=settings.split_point_midi,
         title=title,
+        key_override=settings.key_override,
     )
     midi_path = export_midi(engrave_result.score, out_dir / "score.mid")
 
@@ -87,6 +100,8 @@ def run_reprocess(
         "elapsed_ms": elapsed_ms,
         "detected_bpm": engrave_result.bpm,
         "detected_key": engrave_result.detected_key,
+        "key_candidates": engrave_result.key_candidates,
+        "key_override": settings.key_override,
         "time_signature": engrave_result.time_signature,
         "total_measures": engrave_result.total_measures,
         "active_stems": active_stems,
@@ -120,6 +135,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--min-velocity", type=float, default=DEFAULT_MIN_VELOCITY)
     parser.add_argument("--min-duration-ms", type=float, default=DEFAULT_MIN_DURATION_MS)
     parser.add_argument("--split-point-midi", type=int, default=DEFAULT_SPLIT_POINT_MIDI)
+    parser.add_argument("--key", default=None, help="Manual key override (e.g. 'D major', 'B minor')")
     parser.add_argument("--chunk-duration", type=int, default=90)
     parser.add_argument(
         "--skip-separation",
@@ -155,6 +171,7 @@ def main(argv: list[str] | None = None) -> int:
         min_velocity=args.min_velocity,
         min_duration_ms=args.min_duration_ms,
         split_point_midi=args.split_point_midi,
+        key_override=args.key,
         chunk_duration_sec=args.chunk_duration,
         skip_separation=args.skip_separation,
     )

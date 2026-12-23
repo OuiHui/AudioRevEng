@@ -187,6 +187,7 @@ def execute_full_pipeline(job_id: str) -> dict[str, Any]:
         artifacts["musicxml"] = "score.musicxml"
         artifacts["sync_map"] = "sync_map.json"
         artifacts["midi"] = "score.mid"
+        artifacts["key_candidates"] = list(summary.get("key_candidates") or [])
         artifacts.pop("pdf", None)
 
         storage.sync_to_remote(job_id)
@@ -222,7 +223,12 @@ def execute_reprocess_score(job_id: str, new_settings: dict[str, Any]) -> dict[s
         if job is None:
             raise ValueError(f"Job '{job_id}' not found.")
         merged = dict(job.settings_json or {})
-        merged.update({k: v for k, v in new_settings.items() if v is not None})
+        for key, value in new_settings.items():
+            if key == "key_override":
+                cleaned = str(value).strip() if value is not None else ""
+                merged["key_override"] = cleaned or None
+            elif value is not None:
+                merged[key] = value
         pipeline_settings = PipelineSettings.from_dict(merged)
         source_path = Path(job.source_audio_uri)
         title = _resolve_job_title(job, source_path)
@@ -245,6 +251,7 @@ def execute_reprocess_score(job_id: str, new_settings: dict[str, Any]) -> dict[s
     artifacts["musicxml"] = "score.musicxml"
     artifacts["sync_map"] = "sync_map.json"
     artifacts["midi"] = "score.mid"
+    artifacts["key_candidates"] = list(summary.get("key_candidates") or [])
     artifacts.pop("pdf", None)
     storage.sync_to_remote(job_id)
 

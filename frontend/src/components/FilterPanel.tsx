@@ -33,6 +33,28 @@ const GRID_OPTIONS: { value: QuantizeGrid; label: string }[] = [
   { value: '1/16_triplets', label: '1/16 + Triplets' },
 ];
 
+const PRESETS: {
+  id: string;
+  label: string;
+  grid: QuantizeGrid;
+  minVelocity: number;
+  minDurationMs: number;
+}[] = [
+  { id: 'ballad', label: 'Ballad / Solo Piano', grid: '1/8', minVelocity: 0.35, minDurationMs: 120 },
+  { id: 'standard', label: 'Standard', grid: '1/16', minVelocity: 0.25, minDurationMs: 60 },
+  { id: 'detailed', label: 'Detailed / Triplets', grid: '1/16_triplets', minVelocity: 0.2, minDurationMs: 50 },
+];
+
+const MAJOR_KEYS = [
+  'C major', 'G major', 'D major', 'A major', 'E major', 'B major',
+  'F# major', 'Db major', 'Ab major', 'Eb major', 'Bb major', 'F major',
+];
+
+const MINOR_KEYS = [
+  'A minor', 'E minor', 'B minor', 'F# minor', 'C# minor', 'G# minor',
+  'Eb minor', 'Bb minor', 'F minor', 'C minor', 'G minor', 'D minor',
+];
+
 const STEM_LABELS: { id: PitchedStem; label: string }[] = [
   { id: 'vocals', label: 'Vocals' },
   { id: 'other', label: 'Other' },
@@ -55,6 +77,7 @@ export const FilterPanel: React.FC<FilterPanelProps> = ({
   const [splitMidi, setSplitMidi] = useState<number>(
     Math.min(72, Math.max(48, job.settings.split_point_midi ?? 60))
   );
+  const [keyOverride, setKeyOverride] = useState<string>(job.settings.key_override || '');
   const [stems, setStems] = useState<PitchedStem[]>(
     job.settings.stems?.length ? job.settings.stems : ['vocals', 'bass', 'other']
   );
@@ -66,8 +89,20 @@ export const FilterPanel: React.FC<FilterPanelProps> = ({
     setMinVelocity(job.settings.min_velocity ?? 0.25);
     setMinDurationMs(Math.min(150, Math.max(30, job.settings.min_duration_ms ?? 50)));
     setSplitMidi(Math.min(72, Math.max(48, job.settings.split_point_midi ?? 60)));
+    setKeyOverride(job.settings.key_override || '');
     setStems(job.settings.stems?.length ? job.settings.stems : ['vocals', 'bass', 'other']);
   }, [job.id, job.settings]);
+
+  const activePresetId =
+    PRESETS.find(
+      (p) =>
+        p.grid === grid &&
+        Math.abs(p.minVelocity - minVelocity) < 1e-3 &&
+        Math.abs(p.minDurationMs - minDurationMs) < 1e-3
+    )?.id || null;
+
+  const suggestedKeys = (job.key_candidates || []).filter(Boolean);
+  const autoKeyLabel = suggestedKeys[0] || job.detected_key || 'detect';
 
   const toggleStem = (stem: PitchedStem) => {
     setStems((prev) => {
@@ -86,6 +121,7 @@ export const FilterPanel: React.FC<FilterPanelProps> = ({
       min_duration_ms: minDurationMs,
       split_point_midi: splitMidi,
       stems,
+      key_override: keyOverride || null,
     });
   };
 
@@ -113,6 +149,78 @@ export const FilterPanel: React.FC<FilterPanelProps> = ({
             {Math.round(job.reprocess_elapsed_ms)} ms
           </span>
         )}
+      </div>
+
+      {/* Quick Presets */}
+      <div className="space-y-2">
+        <label className="block font-mono text-[11px] uppercase tracking-[0.16em] text-studio-muted">
+          Presets
+        </label>
+        <div className="flex flex-col gap-1">
+          {PRESETS.map((preset) => (
+            <button
+              key={preset.id}
+              type="button"
+              onClick={() => {
+                setGrid(preset.grid);
+                setMinVelocity(preset.minVelocity);
+                setMinDurationMs(preset.minDurationMs);
+              }}
+              className={[
+                'flex items-center justify-between rounded-lg border px-2.5 py-1.5 text-left text-[11px] font-medium transition',
+                activePresetId === preset.id
+                  ? 'border-amber-accent/60 bg-amber-accent/15 text-amber-soft'
+                  : 'border-studio-border bg-studio-bg text-studio-muted hover:text-studio-text',
+              ].join(' ')}
+            >
+              <span>{preset.label}</span>
+              <span className="font-mono text-[10px] opacity-80">
+                {preset.grid === '1/16_triplets' ? '1/16T' : preset.grid} · {preset.minVelocity.toFixed(2)} · {preset.minDurationMs}ms
+              </span>
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* Key Signature Override */}
+      <div className="space-y-1.5">
+        <label
+          htmlFor="key-override-select"
+          className="block font-mono text-[11px] uppercase tracking-[0.16em] text-studio-muted"
+        >
+          Key Signature
+        </label>
+        <select
+          id="key-override-select"
+          value={keyOverride}
+          onChange={(e) => setKeyOverride(e.target.value)}
+          className="w-full rounded-xl border border-studio-border bg-studio-bg px-3 py-2 text-xs text-studio-text outline-none transition focus:border-amber-accent/70"
+        >
+          <option value="">Auto ({autoKeyLabel})</option>
+          {suggestedKeys.length > 0 && (
+            <optgroup label="Suggested">
+              {suggestedKeys.map((k) => (
+                <option key={`sug-${k}`} value={k}>
+                  {k}
+                </option>
+              ))}
+            </optgroup>
+          )}
+          <optgroup label="Major Keys">
+            {MAJOR_KEYS.map((k) => (
+              <option key={k} value={k}>
+                {k}
+              </option>
+            ))}
+          </optgroup>
+          <optgroup label="Minor Keys">
+            {MINOR_KEYS.map((k) => (
+              <option key={k} value={k}>
+                {k}
+              </option>
+            ))}
+          </optgroup>
+        </select>
       </div>
 
       {/* Rhythm Grid */}
