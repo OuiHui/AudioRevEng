@@ -56,11 +56,12 @@ class JobSettingsSchema(BaseModel):
     stems: list[Literal["vocals", "bass", "other"]] = Field(
         default_factory=lambda: ["vocals", "bass", "other"]
     )
-    quantize_grid: Literal["1/8", "1/16", "1/16_triplets"] = "1/16_triplets"
+    quantize_grid: Literal["1/8", "1/16", "1/16_triplets"] = "1/16"
     min_velocity: float = Field(default=0.25, ge=0.05, le=0.95)
-    min_duration_ms: float = Field(default=50.0, ge=20.0, le=300.0)
+    min_duration_ms: float = Field(default=60.0, ge=20.0, le=300.0)
     split_point_midi: int = Field(default=60, ge=36, le=84)
     key_override: str | None = None
+    preset: str | None = None
     skip_separation: bool = False
 
 

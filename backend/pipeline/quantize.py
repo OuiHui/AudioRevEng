@@ -399,6 +399,100 @@ def _quantize_beat_value(value: float, div: int):
     return Fraction(int(round(value * div)), div)
 
 
+def filter_bass_octave_overtones(
+    events: list[NoteEvent],
+    onset_window_sec: float = 0.06,
+    max_fundamental_midi: int = 55,
+    amp_ratio: float = 0.6,
+    dur_ratio: float = 0.35,
+) -> list[NoteEvent]:
+    """Drop short, quiet 2nd-harmonic octave ghosts triggered just after bass fundamentals.
+
+    Must run in raw seconds before quantization and chord-duration collapse so a faint
+    ~0.4s `G3` overtone cannot inherit a sustained `G2`'s `3.0q` dotted-half duration.
+    """
+    if len(events) < 2:
+        return events
+
+    ordered = sorted(events, key=lambda e: (e.start_sec, e.pitch_midi))
+    keep: list[NoteEvent] = []
+    for hi in ordered:
+        hi_dur = hi.end_sec - hi.start_sec
+        is_ghost = False
+        for lo in ordered:
+            if lo.pitch_midi > max_fundamental_midi:
+                continue
+            if hi.pitch_midi != lo.pitch_midi + 12:
+                continue
+            if abs(hi.start_sec - lo.start_sec) > onset_window_sec:
+                continue
+            lo_dur = lo.end_sec - lo.start_sec
+            if lo_dur <= 0 or lo.amplitude <= 0:
+                continue
+            if hi.amplitude < amp_ratio * lo.amplitude and hi_dur < dur_ratio * lo_dur:
+                is_ghost = True
+                break
+        if not is_ghost:
+            keep.append(hi)
+    return keep
+
+
+def absorb_barline_anticipations(
+    events: list[dict],
+    bar_len_q: float,
+    max_anticipation_q: float = 0.25,
+    min_sustain_q: float = 1.0,
+) -> list[dict]:
+    """Snap tiny `<= max_anticipation_q` early barline attacks onto the next downbeat and dedupe.
+
+    Eliminates early bass/chord ties across barlines (which otherwise spawn a rest-heavy
+    second voice) without erasing genuine fast melodic pickups ending at the barline.
+    """
+    if not events or bar_len_q <= 0:
+        return events
+
+    from fractions import Fraction
+
+    bar_len_f = Fraction(bar_len_q).limit_denominator(12)
+    max_ant_f = Fraction(max_anticipation_q).limit_denominator(12)
+    min_sus_f = Fraction(min_sustain_q).limit_denominator(12)
+
+    by_bar_pitch: dict[tuple[int, int], list[dict]] = {}
+    for ev in events:
+        if ev["start_q"] % bar_len_f == 0:
+            bar_idx = int(ev["start_q"] // bar_len_f)
+            by_bar_pitch.setdefault((bar_idx, ev["pitch_midi"]), []).append(ev)
+
+    cleaned: list[dict] = []
+    for ev in events:
+        next_bar_idx = int(ev["start_q"] // bar_len_f) + 1
+        next_bar_q = bar_len_f * next_bar_idx
+        gap_to_bar = next_bar_q - ev["start_q"]
+        dur_q = ev["end_q"] - ev["start_q"]
+
+        crosses_and_sustains = ev["end_q"] > next_bar_q + Fraction(1, 4) and dur_q >= min_sus_f
+        matches_downbeat = (next_bar_idx, ev["pitch_midi"]) in by_bar_pitch
+
+        if 0 < gap_to_bar <= max_ant_f and (crosses_and_sustains or matches_downbeat):
+            if matches_downbeat:
+                target = by_bar_pitch[(next_bar_idx, ev["pitch_midi"])][0]
+                target["end_q"] = max(target["end_q"], ev["end_q"])
+                target["amplitude"] = max(target["amplitude"], ev["amplitude"])
+                continue
+            ev = {**ev, "start_q": next_bar_q}
+        cleaned.append(ev)
+    return cleaned
+
+
+def _bar_len_from_time_signature(time_signature: str) -> float:
+    """Return quarter-note bar length for a time signature string (default 4.0)."""
+    try:
+        num_s, den_s = time_signature.split("/")
+        return max(1.0, float(int(num_s) * (4.0 / int(den_s))))
+    except Exception:
+        return 4.0
+
+
 def _quantize_stem_to_part(
     stem_name: str,
     events: list[NoteEvent],
@@ -420,6 +514,7 @@ def _quantize_stem_to_part(
     min_ql_frac = Fraction(min_ql).limit_denominator(12)
     filtered = filter_note_events(events, min_velocity=min_velocity, min_duration_ms=min_duration_ms)
     filtered = _merge_attack_split_fragments(filtered)
+    filtered = filter_bass_octave_overtones(filtered)
 
     part = stream.Part(id=stem_name)
     part.partName = stem_name.capitalize()
@@ -527,7 +622,33 @@ def _quantize_stem_to_part(
         if prev is None or (q_dur, velocity) > prev:
             dedup[key] = (q_dur, velocity)
 
-    for (off, pitch_midi), (ql, velocity) in sorted(dedup.items()):
+    # Absorb tiny <=0.25q early barline anticipations onto the next downbeat before building streams.
+    beat_events = [
+        {
+            "start_q": off,
+            "end_q": off + ql,
+            "pitch_midi": pitch_midi,
+            "amplitude": velocity / 127.0,
+        }
+        for (off, pitch_midi), (ql, velocity) in sorted(dedup.items())
+    ]
+    bar_len_q = _bar_len_from_time_signature(beat_grid.time_signature)
+    beat_events = absorb_barline_anticipations(beat_events, bar_len_q=bar_len_q)
+
+    final_dedup: dict[tuple[Fraction, int], tuple[Fraction, int]] = {}
+    for bev in beat_events:
+        off = bev["start_q"]
+        ql = bev["end_q"] - off
+        if ql <= 0:
+            continue
+        pitch_midi = int(bev["pitch_midi"])
+        velocity = int(max(1, min(127, round(bev["amplitude"] * 127))))
+        key = (off, pitch_midi)
+        prev = final_dedup.get(key)
+        if prev is None or (ql, velocity) > prev:
+            final_dedup[key] = (ql, velocity)
+
+    for (off, pitch_midi), (ql, velocity) in sorted(final_dedup.items()):
         n = note.Note(pitch_midi)
         n.quarterLength = ql
         n.volume.velocity = velocity

@@ -616,6 +616,36 @@ def _append_event_or_rest(container, start: Fraction, end: Fraction, ev: dict | 
         container.insert(seg_s, elem)
 
 
+def position_two_voice_rests(part) -> None:
+    """Set `Rest.stepShift` on 2-voice measures so MusicXML emits `<display-step>/<display-octave>`.
+
+    Prevents OSMD from pushing opposing-voice rests far above/below the 5-line staff.
+    `music21`'s XML exporter only writes `<display-step>/<display-octave>` when `stepShift != 0`.
+    """
+    from music21 import chord, note, stream  # type: ignore
+
+    for m in part.getElementsByClass(stream.Measure):
+        voices = list(m.voices)
+        if len(voices) < 2:
+            continue
+
+        for v_idx, voice in enumerate(voices):
+            default_shift = 2 if v_idx == 0 else -2  # Treble: D5/G4; Bass: F3/B2
+            other_voice = voices[1 - v_idx]
+            for r in voice.getElementsByClass(note.Rest):
+                shift = default_shift
+                overlapping = other_voice.getElementsByOffset(
+                    float(r.offset),
+                    float(r.offset + r.quarterLength),
+                    includeEndBoundary=False,
+                    mustBeginInSpan=False,
+                    classList=(note.Note, chord.Chord),
+                )
+                if overlapping:
+                    shift = 3 if v_idx == 0 else -3
+                r.stepShift = max(-4, min(4, shift))
+
+
 def _format_part(
     raw_part,
     clef_obj,
@@ -691,7 +721,7 @@ def _format_part(
             m.insert(0.0, meter.TimeSignature(time_sig_str))
             m.insert(0.0, key.KeySignature(key_obj.sharps))
             if include_tempo:
-                m.insert(0.0, tempo.MetronomeMark(number=round(float(bpm), 1)))
+                m.insert(0.0, tempo.MetronomeMark(number=int(round(float(bpm)))))
 
         chord_events = _collapse_measure_chords(by_measure[m_idx], bar_ql)
         voices_data = _pack_measure_voices(chord_events, bar_ql, max_voices=_MAX_VOICES_PER_STAFF)
@@ -791,6 +821,9 @@ def _format_part(
                             p.accidental.displayStatus = False
                     active_alters[state_key] = alt
 
+    # Set explicit rest vertical offsets (`stepShift`) on 2-voice measures before XML export.
+    position_two_voice_rests(measured)
+
     return measured
 
 
@@ -873,8 +906,8 @@ def prepare_score_and_sync_map(
         (float(p.highestTime) for p in non_empty_parts),
         default=bar_ql,
     )
-    beat_grid_ql = float(max(len(beat_grid.beats_sec) - 1, 0))
-    total_ql = max(bar_ql, max_note_end, min(beat_grid_ql, max_note_end + bar_ql))
+    # Stop right after the last measure containing actual notes (no trailing empty rest bars).
+    total_ql = max(bar_ql, max_note_end)
 
     is_solo_piano = has_other and not has_vocals and not has_bass
     other_label = "Piano" if is_solo_piano else "Other"

@@ -640,3 +640,102 @@ def test_reproc_default_gymnopedie_passes_strict_benchmark(tmp_path: Path):
     report = evaluate_musicxml(Path(summary["musicxml"]), expected_active_stems=["other"])
     assert report["passed"] is True, report
     assert report["xml_audit"]["spurious_natural_count"] == 0
+
+
+def test_two_voice_rests_have_display_step_and_integer_tempo(tmp_path: Path):
+    import xml.etree.ElementTree as ET
+    from music21 import note
+    from pipeline.engrave_prep import position_two_voice_rests
+
+    beats_sec = [round(0.5 + 0.88 * i, 4) for i in range(9)]  # 68.18 BPM -> rounds to 68
+    beat_grid = build_beat_grid(beats_sec, beats_sec[::3])
+    other = [
+        NoteEvent(pitch_midi=43, start_sec=0.5, end_sec=3.0, amplitude=0.72),
+        NoteEvent(pitch_midi=55, start_sec=0.52, end_sec=0.90, amplitude=0.36),  # G3 overtone
+        NoteEvent(pitch_midi=59, start_sec=1.38, end_sec=3.0, amplitude=0.65),
+        NoteEvent(pitch_midi=62, start_sec=1.38, end_sec=3.0, amplitude=0.60),
+        NoteEvent(pitch_midi=66, start_sec=1.38, end_sec=3.0, amplitude=0.55),
+        NoteEvent(pitch_midi=78, start_sec=1.38, end_sec=2.1, amplitude=0.58),
+        NoteEvent(pitch_midi=81, start_sec=2.26, end_sec=3.0, amplitude=0.58),
+    ]
+    raw = RawEvents(job_id="rest-pos-test", stems={"vocals": [], "bass": [], "other": other})
+    parts = quantize_events_to_parts(raw, beat_grid, ["other"], "1/8", 0.25, 50.0)
+    res = prepare_score_and_sync_map(parts, beat_grid, tmp_path, split_point_midi=60, title="Rest Test")
+
+    # Verify integer tempo mark (68, not 68.2) while sync_map preserves exact float.
+    root = ET.parse(str(res.musicxml_path)).getroot()
+    per_min = root.findtext(".//metronome/per-minute")
+    assert per_min == "68", f"Expected integer metronome mark '68', got {per_min!r}"
+    sync_data = json.loads(res.sync_map_path.read_text(encoding="utf-8"))
+    assert math.isclose(sync_data["bpm"], 68.18, abs_tol=0.05)
+
+    # Verify 2-voice rests emit <display-step> and <display-octave> with stepShift in [-4, 4].
+    display_rests = [
+        r for r in root.findall(".//note/rest")
+        if r.find("display-step") is not None and r.find("display-octave") is not None
+    ]
+    assert len(display_rests) > 0, "Expected explicit <display-step>/<display-octave> on 2-voice rests"
+    for part in res.score.parts:
+        position_two_voice_rests(part)
+        for r in part.recurse().getElementsByClass(note.Rest):
+            assert -4 <= (r.stepShift or 0) <= 4
+
+
+def test_bass_overtone_and_barline_anticipation_cleanup():
+    from fractions import Fraction
+    from pipeline.quantize import absorb_barline_anticipations, filter_bass_octave_overtones
+
+    raw_evs = [
+        # Bass G2 + quiet short G3 2nd-harmonic ghost -> G3 must be dropped
+        NoteEvent(pitch_midi=43, start_sec=2.21, end_sec=4.54, amplitude=0.71),
+        NoteEvent(pitch_midi=55, start_sec=2.23, end_sec=2.61, amplitude=0.36),
+        # Intentional upper-register piano octave (C5 + C6) -> both must stay
+        NoteEvent(pitch_midi=72, start_sec=5.00, end_sec=6.50, amplitude=0.70),
+        NoteEvent(pitch_midi=84, start_sec=5.01, end_sec=5.30, amplitude=0.35),
+    ]
+    kept_pitches = [e.pitch_midi for e in filter_bass_octave_overtones(raw_evs)]
+    assert 55 not in kept_pitches
+    assert 43 in kept_pitches and 72 in kept_pitches and 84 in kept_pitches
+
+    beat_evs = [
+        # Early D2 anticipation crossing barline 3.0 -> must snap to 3.0
+        {"start_q": Fraction(11, 4), "end_q": Fraction(6, 1), "pitch_midi": 38, "amplitude": 0.68},
+        # Short melodic 16th pickup ending cleanly at barline 3.0 (no downbeat match) -> must stay
+        {"start_q": Fraction(11, 4), "end_q": Fraction(3, 1), "pitch_midi": 74, "amplitude": 0.60},
+    ]
+    absorbed = absorb_barline_anticipations(beat_evs, bar_len_q=3.0)
+    d2 = [e for e in absorbed if e["pitch_midi"] == 38][0]
+    d5 = [e for e in absorbed if e["pitch_midi"] == 74][0]
+    assert d2["start_q"] == Fraction(3, 1)
+    assert d5["start_q"] == Fraction(11, 4)
+
+
+def test_select_initial_preset_ballad_and_standard():
+    from app.worker import select_initial_preset
+
+    # Slow sparse solo piano (Gymnopedie-like: ~1.1 attacks/sec, 100% other)
+    ballad_events = {
+        "vocals": [],
+        "bass": [],
+        "other": [
+            {"pitch_midi": 43, "start_sec": i * 0.9, "end_sec": i * 0.9 + 2.0, "amplitude": 0.65}
+            for i in range(40)
+        ],
+    }
+    p_ballad = select_initial_preset(ballad_events, detected_bpm=68.2, duration_sec=40.0)
+    assert p_ballad["preset"] == "ballad_solo_piano"
+    assert p_ballad["quantize_grid"] == "1/8"
+    assert p_ballad["min_velocity"] == 0.35
+    assert p_ballad["min_duration_ms"] == 120.0
+
+    # Dense multi-stem pop track -> Standard (1/16, 0.25, 60ms)
+    pop_events = {
+        "vocals": [{"pitch_midi": 64, "start_sec": i * 0.2, "end_sec": i * 0.2 + 0.18, "amplitude": 0.7} for i in range(60)],
+        "bass": [{"pitch_midi": 40, "start_sec": i * 0.5, "end_sec": i * 0.5 + 0.4, "amplitude": 0.7} for i in range(24)],
+        "other": [{"pitch_midi": 60, "start_sec": i * 0.25, "end_sec": i * 0.25 + 0.2, "amplitude": 0.6} for i in range(48)],
+    }
+    p_pop = select_initial_preset(pop_events, detected_bpm=120.0, duration_sec=12.0)
+    assert p_pop["preset"] == "standard"
+    assert p_pop["quantize_grid"] == "1/16"
+    assert p_pop["min_velocity"] == 0.25
+    assert p_pop["min_duration_ms"] == 60.0

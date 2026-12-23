@@ -19,6 +19,7 @@ export interface JobSettings {
   min_duration_ms: number;
   split_point_midi: number;
   key_override?: string | null;
+  preset?: string | null;
   skip_separation?: boolean;
 }
 

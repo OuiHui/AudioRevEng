@@ -454,8 +454,9 @@ def export_artifact(
         except RuntimeError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     return FileResponse(
         path=str(pdf_path),
         media_type="application/pdf",
-        filename=f"{stem_base}.pdf",
+        filename=f"{stem_base}_{stamp}.pdf",
     )

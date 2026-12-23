@@ -169,23 +169,97 @@ export const ScoreViewer = React.forwardRef<ScoreViewerHandle, ScoreViewerProps>
         },
         printScore(title?: string) {
           const container = containerRef.current;
-          if (!container) return false;
-          const svgs = Array.from(container.querySelectorAll('svg'));
-          if (svgs.length === 0) return false;
+          const osmd = osmdRef.current;
+          if (!container || !osmd) return false;
 
-          const safeTitle = (title || 'Song-to-Notes Score')
+          const now = new Date();
+          const pad = (n: number) => String(n).padStart(2, '0');
+          const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}_${pad(now.getHours())}-${pad(now.getMinutes())}-${pad(now.getSeconds())}`;
+          const rawBase = (title || 'Song-to-Notes Score')
+            .replace(/[<>:"/\\|?*\x00-\x1f]+/g, '_')
+            .trim();
+          const uniqueTitle = `${rawBase || 'Song-to-Notes Score'}_${stamp}`;
+          const safeTitle = uniqueTitle
             .replace(/&/g, '&amp;')
             .replace(/</g, '&lt;')
             .replace(/>/g, '&gt;');
-          const markup = svgs
-            .map((svg) => {
-              const clone = svg.cloneNode(true) as SVGElement;
-              clone.style.width = '100%';
-              clone.style.height = 'auto';
-              clone.style.display = 'block';
-              return `<div class="score-page">${clone.outerHTML}</div>`;
-            })
-            .join('');
+
+          const prevZoom = osmd.zoom;
+          const savedStepIdx = currentStepIdxRef.current;
+          const wasCursorHidden = Boolean(
+            (osmd.cursor as unknown as { hidden?: boolean } | undefined)?.hidden
+          );
+
+          let markup = '';
+          try {
+            // Hide playback cursor and tighten zoom slightly so Letter_P fits cleanly on fewer pages.
+            osmd.cursor.hide();
+            osmd.zoom = Math.min(prevZoom, 0.72);
+            osmd.setPageFormat('Letter_P');
+            osmd.render();
+            osmd.cursor.hide();
+
+            const stripCursorNodes = (root: HTMLElement) => {
+              root
+                .querySelectorAll('img[id^="cursorImg"], .cursorImg, [class*="cursor"]')
+                .forEach((el) => el.remove());
+            };
+
+            const pageDivs = Array.from(
+              container.querySelectorAll('div[id^="osmdCanvasPage"]')
+            );
+            if (pageDivs.length > 0) {
+              markup = pageDivs
+                .map((pageDiv) => {
+                  const clone = pageDiv.cloneNode(true) as HTMLElement;
+                  stripCursorNodes(clone);
+                  clone.style.width = '100%';
+                  clone.style.height = 'auto';
+                  clone.style.overflow = 'hidden';
+                  clone.style.margin = '0';
+                  clone.style.padding = '0';
+                  clone.querySelectorAll('svg').forEach((svg) => {
+                    svg.style.width = '100%';
+                    svg.style.height = 'auto';
+                    svg.style.display = 'block';
+                  });
+                  return `<div class="score-page">${clone.outerHTML}</div>`;
+                })
+                .join('');
+            } else {
+              const svgs = Array.from(container.querySelectorAll('svg'));
+              markup = svgs
+                .map((svg) => {
+                  const clone = svg.cloneNode(true) as SVGElement;
+                  clone.style.width = '100%';
+                  clone.style.height = 'auto';
+                  clone.style.display = 'block';
+                  return `<div class="score-page">${clone.outerHTML}</div>`;
+                })
+                .join('');
+            }
+          } finally {
+            // Immediately restore zoom, Endless layout, and cursor position/visibility.
+            try {
+              osmd.zoom = prevZoom;
+              osmd.setPageFormat('Endless');
+              osmd.render();
+              indexCursorSteps(osmd);
+              if (savedStepIdx > 0 && savedStepIdx < cursorStepsRef.current.length) {
+                for (let i = 0; i < savedStepIdx; i += 1) {
+                  osmd.cursor.next();
+                }
+                currentStepIdxRef.current = savedStepIdx;
+              }
+              if (wasCursorHidden) {
+                osmd.cursor.hide();
+              }
+            } catch {
+              // Ignore teardown/resize race
+            }
+          }
+
+          if (!markup) return false;
 
           const iframe = document.createElement('iframe');
           iframe.style.position = 'fixed';
@@ -211,23 +285,42 @@ export const ScoreViewer = React.forwardRef<ScoreViewerHandle, ScoreViewerProps>
   <meta charset="utf-8" />
   <title>${safeTitle}</title>
   <style>
-    @page { margin: 12mm; }
+    @page { size: letter portrait; margin: 10mm; }
     * { box-sizing: border-box; }
     body { margin: 0; padding: 0; background: #fff; color: #111; }
-    .score-page { width: 100%; margin: 0 0 12px 0; break-inside: avoid; }
-    .score-page + .score-page { break-before: page; }
-    svg { width: 100% !important; height: auto !important; display: block; }
+    .score-page, div[id^="osmdCanvasPage"] {
+      width: 100%;
+      margin: 0;
+      padding: 0;
+      overflow: hidden;
+      break-inside: avoid;
+      page-break-after: always;
+    }
+    .score-page:last-child, div[id^="osmdCanvasPage"]:last-child {
+      page-break-after: auto;
+    }
+    svg { width: 100% !important; height: auto !important; max-height: 255mm; display: block; margin: 0 auto; }
   </style>
 </head>
 <body>${markup}</body>
 </html>`);
           doc.close();
 
-          const cleanup = () => window.setTimeout(() => iframe.remove(), 1000);
+          const prevDocTitle = document.title;
+          let cleaned = false;
+          const cleanup = () => {
+            if (cleaned) return;
+            cleaned = true;
+            document.title = prevDocTitle;
+            window.setTimeout(() => iframe.remove(), 1000);
+          };
           win.addEventListener('afterprint', cleanup, { once: true });
           window.setTimeout(() => {
+            document.title = uniqueTitle;
             win.focus();
             win.print();
+            // Fallback title restore in case a browser does not fire afterprint on the iframe.
+            window.setTimeout(cleanup, 60000);
           }, 150);
           return true;
         },

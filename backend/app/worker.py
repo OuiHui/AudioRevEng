@@ -42,6 +42,49 @@ except ImportError:
     celery_app = None
 
 
+def select_initial_preset(
+    raw_events: dict[str, list[dict[str, Any]]],
+    detected_bpm: float,
+    duration_sec: float,
+) -> dict[str, Any]:
+    """Choose an initial quantization/filter preset from time-domain onset density and BPM.
+
+    Uses 40 ms onset-cluster rate alongside BPM so half/double-time beat tracking never
+    misclassifies a slow solo piano piece as dense dance/pop.
+    """
+    all_notes = [n for stem, evs in raw_events.items() if stem != "drums" for n in evs]
+    strong = sorted(
+        (n for n in all_notes if float(n.get("amplitude", 0.0)) >= 0.25),
+        key=lambda x: float(x.get("start_sec", 0.0)),
+    )
+
+    clusters: list[float] = []
+    for n in strong:
+        t = float(n.get("start_sec", 0.0))
+        if not clusters or (t - clusters[-1]) > 0.04:
+            clusters.append(t)
+
+    attacks_per_sec = len(clusters) / max(float(duration_sec), 1.0)
+    other_share = len(raw_events.get("other", [])) / max(len(all_notes), 1)
+
+    # 1. Slow / sparse solo instrument -> Ballad / Solo Piano
+    if (detected_bpm <= 85.0 or attacks_per_sec < 2.2) and attacks_per_sec < 2.8 and other_share >= 0.80:
+        return {
+            "preset": "ballad_solo_piano",
+            "quantize_grid": "1/8",
+            "min_velocity": 0.35,
+            "min_duration_ms": 120.0,
+        }
+
+    # 2. Fallback to clean Standard (1/16) rather than 1/16_triplets to avoid spurious tuplets.
+    return {
+        "preset": "standard",
+        "quantize_grid": "1/16",
+        "min_velocity": 0.25,
+        "min_duration_ms": 60.0,
+    }
+
+
 def _update_job(
     job_id: str,
     *,
@@ -148,7 +191,7 @@ def execute_full_pipeline(job_id: str) -> dict[str, Any]:
 
         # Stage 2: Polyphonic Transcription (basic-pitch ONNX)
         _update_job(job_id, status=JobStatus.TRANSCRIBING, progress_pct=40)
-        run_transcription(
+        raw_events = run_transcription(
             job_id=job_id,
             stem_paths=sep_result.stem_paths,
             job_dir=job_dir,
@@ -168,11 +211,34 @@ def execute_full_pipeline(job_id: str) -> dict[str, Any]:
             fallback_duration_sec=sep_result.duration_sec,
         )
         artifacts["beat_grid"] = "beat_grid.json"
+
+        # Auto-select initial engraving preset when upload did not specify one explicitly.
+        if not pipeline_settings.preset:
+            raw_dict = raw_events.to_dict().get("stems", {})
+            chosen = select_initial_preset(
+                raw_events=raw_dict,
+                detected_bpm=beat_grid.bpm,
+                duration_sec=sep_result.duration_sec,
+            )
+            pipeline_settings.preset = str(chosen["preset"])
+            pipeline_settings.quantize_grid = str(chosen["quantize_grid"])
+            pipeline_settings.min_velocity = float(chosen["min_velocity"])
+            pipeline_settings.min_duration_ms = float(chosen["min_duration_ms"])
+            logger.info(
+                "Auto-selected initial preset '%s' for job %s (grid=%s, min_v=%.2f, min_d=%.0fms)",
+                pipeline_settings.preset,
+                job_id,
+                pipeline_settings.quantize_grid,
+                pipeline_settings.min_velocity,
+                pipeline_settings.min_duration_ms,
+            )
+
         _update_job(
             job_id,
             progress_pct=82,
             detected_bpm=beat_grid.bpm,
             time_signature=beat_grid.time_signature,
+            settings_json=pipeline_settings.to_dict(),
             artifacts_json=artifacts,
         )
 
@@ -227,8 +293,14 @@ def execute_reprocess_score(job_id: str, new_settings: dict[str, Any]) -> dict[s
             if key == "key_override":
                 cleaned = str(value).strip() if value is not None else ""
                 merged["key_override"] = cleaned or None
+            elif key == "preset":
+                cleaned = str(value).strip() if value is not None else ""
+                merged["preset"] = cleaned or None
             elif value is not None:
                 merged[key] = value
+        # Clear stale auto-preset label when user explicitly tweaks parameters without naming a preset.
+        if "preset" not in new_settings:
+            merged["preset"] = None
         pipeline_settings = PipelineSettings.from_dict(merged)
         source_path = Path(job.source_audio_uri)
         title = _resolve_job_title(job, source_path)

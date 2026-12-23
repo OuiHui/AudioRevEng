@@ -279,7 +279,11 @@ function App() {
         /[<>:"/\\|?*]+/g,
         '_'
       );
-    await downloadExport(activeJob.export_urls[fmt], `${base}.${ext}`);
+    const stamp =
+      fmt === 'pdf'
+        ? `_${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}`
+        : '';
+    await downloadExport(activeJob.export_urls[fmt], `${base}${stamp}.${ext}`);
   };
 
   const handlePrintPdf = () => {

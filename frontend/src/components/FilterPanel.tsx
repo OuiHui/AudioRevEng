@@ -40,7 +40,7 @@ const PRESETS: {
   minVelocity: number;
   minDurationMs: number;
 }[] = [
-  { id: 'ballad', label: 'Ballad / Solo Piano', grid: '1/8', minVelocity: 0.35, minDurationMs: 120 },
+  { id: 'ballad_solo_piano', label: 'Ballad / Solo Piano', grid: '1/8', minVelocity: 0.35, minDurationMs: 120 },
   { id: 'standard', label: 'Standard', grid: '1/16', minVelocity: 0.25, minDurationMs: 60 },
   { id: 'detailed', label: 'Detailed / Triplets', grid: '1/16_triplets', minVelocity: 0.2, minDurationMs: 50 },
 ];
