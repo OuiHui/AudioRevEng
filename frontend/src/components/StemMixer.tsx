@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Loader2, Pause, Play, RotateCcw, Volume2, VolumeX } from 'lucide-react';
-import type { StemName, SyncMap } from '../api/client';
+import { resolveApiUrl, type StemName, type SyncMap } from '../api/client';
 import { formatTimecode, timeToScorePosition } from '../utils/sync';
 
 const STEM_META: { id: StemName; label: string; accent: string }[] = [
@@ -130,7 +130,7 @@ export const StemMixer: React.FC<StemMixerProps> = ({
           availableEntries.map(async ({ id }) => {
             const url = stems[id];
             if (!url) return;
-            const res = await fetch(url);
+            const res = await fetch(resolveApiUrl(url));
             if (!res.ok) throw new Error(`Failed to fetch stem '${id}'`);
             const buf = await res.arrayBuffer();
             const audioBuf = await ctx.decodeAudioData(buf);

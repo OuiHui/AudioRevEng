@@ -95,7 +95,13 @@ export interface Capabilities {
   full_pipeline_ready: boolean;
 }
 
-const API_BASE = '/api/v1';
+const API_ORIGIN = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/+$/, '');
+const API_BASE = `${API_ORIGIN}/api/v1`;
+
+export function resolveApiUrl(url: string): string {
+  if (!API_ORIGIN || /^https?:\/\//i.test(url)) return url;
+  return `${API_ORIGIN}${url.startsWith('/') ? '' : '/'}${url}`;
+}
 
 async function readErrorMessage(response: Response): Promise<string> {
   try {
@@ -196,8 +202,9 @@ export async function reprocessJob(jobId: string, params: ReprocessParams): Prom
 }
 
 export async function fetchMusicXml(url: string, versionTag: string): Promise<string> {
-  const sep = url.includes('?') ? '&' : '?';
-  const res = await fetch(`${url}${sep}v=${encodeURIComponent(versionTag)}`, {
+  const fullUrl = resolveApiUrl(url);
+  const sep = fullUrl.includes('?') ? '&' : '?';
+  const res = await fetch(`${fullUrl}${sep}v=${encodeURIComponent(versionTag)}`, {
     cache: 'no-store',
   });
   if (!res.ok) throw new Error(await readErrorMessage(res));
@@ -205,8 +212,9 @@ export async function fetchMusicXml(url: string, versionTag: string): Promise<st
 }
 
 export async function fetchSyncMap(url: string, versionTag: string): Promise<SyncMap> {
-  const sep = url.includes('?') ? '&' : '?';
-  const res = await fetch(`${url}${sep}v=${encodeURIComponent(versionTag)}`, {
+  const fullUrl = resolveApiUrl(url);
+  const sep = fullUrl.includes('?') ? '&' : '?';
+  const res = await fetch(`${fullUrl}${sep}v=${encodeURIComponent(versionTag)}`, {
     cache: 'no-store',
   });
   if (!res.ok) throw new Error(await readErrorMessage(res));
@@ -214,7 +222,7 @@ export async function fetchSyncMap(url: string, versionTag: string): Promise<Syn
 }
 
 export async function downloadExport(url: string, fallbackFilename: string): Promise<void> {
-  const res = await fetch(url, { cache: 'no-store' });
+  const res = await fetch(resolveApiUrl(url), { cache: 'no-store' });
   if (!res.ok) throw new Error(await readErrorMessage(res));
 
   const disposition = res.headers.get('content-disposition') || '';
