@@ -194,6 +194,79 @@ def filter_note_events(
     return out
 
 
+def _merge_attack_split_fragments(
+    events: list[NoteEvent],
+    max_gap_sec: float = 0.05,
+    max_fragment_ms: float = 180.0,
+) -> list[NoteEvent]:
+    """Merge consecutive same-pitch fragments caused by basic-pitch onset splitting."""
+    by_pitch: dict[int, list[NoteEvent]] = {}
+    for ev in events:
+        by_pitch.setdefault(ev.pitch_midi, []).append(ev)
+
+    merged: list[NoteEvent] = []
+    for pitch_midi, pitch_evs in by_pitch.items():
+        pitch_evs.sort(key=lambda e: (e.start_sec, e.end_sec))
+        current = pitch_evs[0]
+        for nxt in pitch_evs[1:]:
+            gap = nxt.start_sec - current.end_sec
+            cur_ms = (current.end_sec - current.start_sec) * 1000.0
+            nxt_ms = (nxt.end_sec - nxt.start_sec) * 1000.0
+            if gap <= 0.0 or (gap <= max_gap_sec and min(cur_ms, nxt_ms) <= max_fragment_ms):
+                current = NoteEvent(
+                    pitch_midi=pitch_midi,
+                    start_sec=current.start_sec,
+                    end_sec=max(current.end_sec, nxt.end_sec),
+                    amplitude=max(current.amplitude, nxt.amplitude),
+                )
+            else:
+                merged.append(current)
+                current = nxt
+        merged.append(current)
+
+    merged.sort(key=lambda e: (e.start_sec, e.pitch_midi))
+    return merged
+
+
+def _choose_beat_divisor(
+    local_onsets: list[float],
+    divisors: tuple[int, ...],
+) -> int:
+    """Choose a single consistent subdivision divisor for one integer beat `[b, b+1)`.
+
+    When both binary (e.g. 4) and triplet (3) divisors are enabled, pick triplet only
+    when onsets genuinely land closer to `1/3` or `2/3` than to the binary grid.
+    """
+    if len(divisors) == 1:
+        return divisors[0]
+
+    binary_div = 4 if 4 in divisors else max(d for d in divisors if d != 3)
+    if 3 not in divisors or not local_onsets:
+        return binary_div
+
+    def grid_err(val: float, div: int) -> float:
+        return abs(val - round(val * div) / float(div))
+
+    # Ignore onsets near beat boundaries (0 or 1), which belong equally to both grids.
+    interior = [x for x in local_onsets if 0.12 <= x <= 0.88]
+    if not interior:
+        return binary_div
+
+    err_bin = sum(grid_err(x, binary_div) for x in interior)
+    err_tri = sum(grid_err(x, 3) for x in interior)
+    # Require a clear win for triplets so slight humanization never spawns needless tuplets.
+    if err_tri < err_bin * 0.7 and any(abs(x - 0.5) > 0.08 for x in interior):
+        return 3
+    return binary_div
+
+
+def _quantize_beat_value(value: float, div: int):
+    """Snap a beat timestamp to an exact Fraction multiple of `1/div`."""
+    from fractions import Fraction
+
+    return Fraction(int(round(value * div)), div)
+
+
 def _quantize_stem_to_part(
     stem_name: str,
     events: list[NoteEvent],
@@ -202,12 +275,19 @@ def _quantize_stem_to_part(
     min_velocity: float,
     min_duration_ms: float,
 ):
-    """Warp filtered NoteEvents into beats and quantize via music21."""
+    """Warp filtered NoteEvents into beats and quantize on a beat-local consistent grid.
+
+    Every beat uses exactly one subdivision divisor (never mixing 1/4 and 1/3 endpoints
+    on the same note), eliminating bogus `6:5`, `5:4`, `12:7`, `32:29` tuplets.
+    """
+    from fractions import Fraction
     from music21 import note, stream  # type: ignore
 
     divisors = quantize_grid_to_divisors(quantize_grid)
     min_ql = quantize_grid_min_ql(quantize_grid)
+    min_ql_frac = Fraction(min_ql).limit_denominator(12)
     filtered = filter_note_events(events, min_velocity=min_velocity, min_duration_ms=min_duration_ms)
+    filtered = _merge_attack_split_fragments(filtered)
 
     part = stream.Part(id=stem_name)
     part.partName = stem_name.capitalize()
@@ -215,52 +295,78 @@ def _quantize_stem_to_part(
     if not filtered:
         return part
 
+    # First pass: warp all events into continuous quarter-note beats.
+    warped: list[tuple[float, float, int, int]] = []
+    onsets_by_beat: dict[int, list[float]] = {}
     for ev in filtered:
         start_b = max(0.0, time_to_beat(ev.start_sec, beat_grid.beats_sec))
         end_b = max(start_b + 1e-3, time_to_beat(ev.end_sec, beat_grid.beats_sec))
-        dur_b = max(0.05, end_b - start_b)
+        velocity = int(max(1, min(127, round(ev.amplitude * 127))))
+        warped.append((start_b, end_b, int(ev.pitch_midi), velocity))
+        beat_idx = int(math.floor(start_b))
+        onsets_by_beat.setdefault(beat_idx, []).append(start_b - beat_idx)
 
-        m21_note = note.Note(ev.pitch_midi)
-        m21_note.quarterLength = dur_b
-        m21_note.volume.velocity = int(max(1, min(127, round(ev.amplitude * 127))))
-        part.insert(start_b, m21_note)
+    # Second pass: select one divisor per beat (binary vs triplet) for clean rhythms.
+    beat_divisor: dict[int, int] = {
+        b_idx: _choose_beat_divisor(locs, divisors)
+        for b_idx, locs in onsets_by_beat.items()
+    }
+    fallback_div = divisors[0]
 
-    # Run music21 quantization strictly on offsets & durations.
-    part.quantize(
-        quarterLengthDivisors=divisors,
-        processOffsets=True,
-        processDurations=True,
-        inPlace=True,
-    )
+    # Third pass: snap starts and ends coherently without mixing triplet and binary grids.
+    dedup: dict[tuple[Fraction, int], tuple[Fraction, int]] = {}
+    for start_b, end_b, pitch_midi, velocity in warped:
+        s_beat = int(math.floor(start_b))
+        s_div = beat_divisor.get(s_beat, fallback_div)
+        q_start = _quantize_beat_value(start_b, s_div)
+        if q_start < 0:
+            q_start = Fraction(0)
 
-    # Cleanup post-quantization: suppress zero-length grace artifacts, sub-grid jitter, and duplicates.
-    cleaned = stream.Part(id=stem_name)
-    cleaned.partName = stem_name.capitalize()
-    dedup: dict[tuple[float, int], tuple[float, int]] = {}
+        e_beat = int(math.floor(end_b))
+        start_is_triplet = (q_start.denominator == 3)
+        if start_is_triplet:
+            # Keep triplet-onset notes on thirds within the beat, or land cleanly on an integer beat.
+            if e_beat == int(math.floor(float(q_start))):
+                q_end = _quantize_beat_value(end_b, 3)
+            else:
+                q_end = Fraction(int(round(end_b)), 1)
+                if q_end <= q_start:
+                    q_end = q_start + Fraction(1, 3)
+        else:
+            raw_dur_b = end_b - float(q_start)
+            e_div = beat_divisor.get(e_beat, fallback_div)
+            if e_div == 3 and e_beat > int(math.floor(float(q_start))):
+                # Avoid a binary-start -> triplet-end mixed duration (e.g. 7/12 or 5/12).
+                q_end = Fraction(int(round(end_b)), 1)
+            elif raw_dur_b >= 0.85 and q_start.denominator in (1, 2):
+                # Snap noisy sustained-note releases to half-beats (avoids 3.75q = 3+0.75 ties).
+                q_end = _quantize_beat_value(end_b, 2)
+            elif e_div == 3:
+                q_end = _quantize_beat_value(end_b, fallback_div)
+            else:
+                q_end = _quantize_beat_value(end_b, e_div)
 
-    for elem in part.recurse().notes:
-        offset = max(0.0, float(elem.offset))
-        # Snap offset cleanly to the nearest grid step to avoid float noise (e.g. 0.3333333).
-        snapped_offset = _snap_to_divisors(offset, divisors)
-        raw_ql = float(elem.quarterLength)
-        snapped_ql = _snap_to_divisors(max(raw_ql, min_ql), divisors)
-        if snapped_ql < min_ql:
-            snapped_ql = min_ql
-        pitch_midi = int(elem.pitch.midi)
-        velocity = int(elem.volume.velocity) if elem.volume and elem.volume.velocity is not None else 90
+        min_step = Fraction(1, 3) if start_is_triplet else max(Fraction(1, s_div), min_ql_frac)
+        if q_end - q_start < min_step:
+            q_end = q_start + min_step
 
-        key = (round(snapped_offset, 4), pitch_midi)
+        q_dur = q_end - q_start
+        # Final safety clamp: never emit sub-grid fragments shorter than 0.25q.
+        if q_dur < Fraction(1, 4):
+            q_dur = Fraction(1, 3) if start_is_triplet else Fraction(1, 4)
+
+        key = (q_start, pitch_midi)
         prev = dedup.get(key)
-        if prev is None or (snapped_ql, velocity) > prev:
-            dedup[key] = (snapped_ql, velocity)
+        if prev is None or (q_dur, velocity) > prev:
+            dedup[key] = (q_dur, velocity)
 
     for (off, pitch_midi), (ql, velocity) in sorted(dedup.items()):
         n = note.Note(pitch_midi)
         n.quarterLength = ql
         n.volume.velocity = velocity
-        cleaned.insert(off, n)
+        part.insert(off, n)
 
-    return cleaned
+    return part
 
 
 def _snap_to_divisors(value: float, divisors: tuple[int, ...]) -> float:
@@ -275,7 +381,6 @@ def _snap_to_divisors(value: float, divisors: tuple[int, ...]) -> float:
         if err < best_err:
             best_err = err
             best_val = candidate
-    # Return exact rational floats that music21 recognizes cleanly (e.g. 1/3, 2/3, 0.25)
     for div in divisors:
         candidate = round(value * div) / float(div)
         if abs(candidate - best_val) < 1e-9:

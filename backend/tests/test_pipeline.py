@@ -432,3 +432,72 @@ def test_api_upload_validation_and_reprocess_and_export(tmp_path: Path):
     assert not job_dir.exists()
     assert client.get(f"/api/v1/jobs/{job_id}").status_code == 404
     assert client.delete(f"/api/v1/jobs/{job_id}").status_code == 404
+
+
+def test_stem_energy_gate_skips_silent_bleed_stems(tmp_path: Path):
+    from pipeline.common import filter_active_stems_by_energy
+    from pipeline.transcribe import run_transcription
+
+    loud_other = _write_test_wav(tmp_path / "other.wav", duration_sec=0.5, amplitude=0.25)
+    bleed_bass = _write_test_wav(tmp_path / "bass.wav", duration_sec=0.5, amplitude=0.004)  # ~1.6%
+    silent_voc = _write_test_wav(tmp_path / "vocals.wav", duration_sec=0.5, amplitude=0.0002)
+
+    stem_paths = {"vocals": silent_voc, "bass": bleed_bass, "other": loud_other}
+    kept, silent = filter_active_stems_by_energy(stem_paths, ["vocals", "bass", "other"])
+    assert kept == ["other"]
+    assert set(silent) == {"vocals", "bass"}
+
+    called: list[str] = []
+
+    class RecordingTranscriber:
+        def transcribe_stem(self, wav_path, **_kwargs):
+            called.append(Path(wav_path).stem)
+            return [NoteEvent(pitch_midi=62, start_sec=0.1, end_sec=0.4, amplitude=0.7)]
+
+    raw = run_transcription(
+        job_id="gate-test",
+        stem_paths=stem_paths,
+        job_dir=tmp_path / "out",
+        active_stems=["vocals", "bass", "other"],
+        save_raw_midi=False,
+        transcriber=RecordingTranscriber(),
+    )
+    assert called == ["other"]
+    assert raw.stems["vocals"] == []
+    assert raw.stems["bass"] == []
+    assert len(raw.stems["other"]) == 1
+
+
+def test_polyphonic_grand_staff_has_no_overflow_or_bad_tuplets_or_spurious_naturals(tmp_path: Path):
+    # Mimics Gymnopedie No. 1: sustained bass G2 dotted half + beat-2 chord with mismatched releases
+    # + mixed triplet/16th timing jitter across several measures in 3/4.
+    beats_sec = [round(0.5 + 0.88 * i, 4) for i in range(18)]
+    downbeats_sec = beats_sec[::3]
+    beat_grid = build_beat_grid(beats_sec, downbeats_sec)
+
+    other: list[NoteEvent] = []
+    for bar in range(5):
+        t0 = beats_sec[bar * 3]
+        # Bass pedal sustained across full bar
+        other.append(NoteEvent(pitch_midi=43 if bar % 2 == 0 else 38, start_sec=t0, end_sec=t0 + 2.55, amplitude=0.7))
+        # Beat-2 chord with intentionally different release lengths (was overflowing 3/4!)
+        other.append(NoteEvent(pitch_midi=59, start_sec=t0 + 0.89, end_sec=t0 + 2.50, amplitude=0.65))
+        other.append(NoteEvent(pitch_midi=62, start_sec=t0 + 0.90, end_sec=t0 + 2.52, amplitude=0.60))
+        other.append(NoteEvent(pitch_midi=66, start_sec=t0 + 0.87, end_sec=t0 + 1.62, amplitude=0.50))
+        # Subtle off-beat note that previously mixed 1/4 and 1/3 divisors
+        if bar == 2:
+            other.append(NoteEvent(pitch_midi=78, start_sec=t0 + 1.18, end_sec=t0 + 2.40, amplitude=0.62))
+
+    raw = RawEvents(job_id="poly-test", stems={"vocals": [], "bass": [], "other": other})
+    parts = quantize_events_to_parts(raw, beat_grid, ["other"], "1/16_triplets", 0.25, 50.0)
+    res = prepare_score_and_sync_map(parts, beat_grid, tmp_path, split_point_midi=60, title="Poly Test")
+
+    report = evaluate_musicxml(res.musicxml_path, expected_active_stems=["other"])
+    assert report["checks"]["measure_integrity"], report
+    assert report["checks"]["clean_tuplets"], report
+    assert report["checks"]["visible_rests"], report
+    assert report["checks"]["clean_accidentals"], report
+    assert report["checks"]["no_dropout"], report
+    assert report["passed"] is True
+    # Only the Piano grand staff should be emitted (no empty Vocals / Bass staves).
+    assert len(report["parts"]) == 2

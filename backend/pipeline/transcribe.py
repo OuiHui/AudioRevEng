@@ -11,7 +11,14 @@ from typing import Protocol
 # Prevent slow/stalled numba cache writes into read-only site-packages on Windows.
 os.environ.setdefault("NUMBA_CACHE_DIR", tempfile.gettempdir())
 
-from .common import PITCHED_STEMS, NoteEvent, RawEvents
+from .common import (
+    DEFAULT_MIN_STEM_RMS_ABS,
+    DEFAULT_MIN_STEM_RMS_RATIO,
+    PITCHED_STEMS,
+    NoteEvent,
+    RawEvents,
+    filter_active_stems_by_energy,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -143,16 +150,31 @@ def run_transcription(
     minimum_note_length_ms: float = DEFAULT_MINIMUM_NOTE_LENGTH_MS,
     save_raw_midi: bool = True,
     transcriber: StemTranscriber | None = None,
+    min_stem_rms_ratio: float = DEFAULT_MIN_STEM_RMS_RATIO,
+    min_stem_rms_abs: float = DEFAULT_MIN_STEM_RMS_ABS,
 ) -> RawEvents:
-    """Execute Stage 2 on pitched stems (`vocals`, `bass`, `other`) skipping `drums`."""
+    """Execute Stage 2 on pitched stems (`vocals`, `bass`, `other`) skipping `drums` and silent stems."""
     out_dir = Path(job_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     raw_midi_dir = out_dir / "raw_midi"
     engine = transcriber or BasicPitchOnnxTranscriber()
 
+    gated_stems, silent_stems = filter_active_stems_by_energy(
+        stem_paths=stem_paths,
+        active_stems=active_stems,
+        min_rms_ratio=min_stem_rms_ratio,
+        min_rms_abs=min_stem_rms_abs,
+    )
+    if silent_stems:
+        logger.info(
+            "Skipping near-silent/bleed stems before basic-pitch: %s (keeping %s)",
+            silent_stems,
+            gated_stems,
+        )
+
     raw_events = RawEvents(job_id=job_id)
     for stem in PITCHED_STEMS:
-        if stem not in active_stems or stem not in stem_paths:
+        if stem not in gated_stems or stem not in stem_paths:
             raw_events.stems[stem] = []
             continue
         wav_path = Path(stem_paths[stem])

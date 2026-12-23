@@ -19,6 +19,7 @@ from .common import (
     BeatGrid,
     PipelineSettings,
     RawEvents,
+    filter_active_stems_by_energy,
 )
 from .engrave_prep import prepare_score_and_sync_map
 from .export import export_midi, export_pdf
@@ -39,10 +40,27 @@ def run_reprocess(
     raw_events = RawEvents.load(out_dir / "raw_events.json")
     beat_grid = BeatGrid.load(out_dir / "beat_grid.json")
 
+    stems_dir = out_dir / "stems"
+    stem_paths = {
+        stem: stems_dir / f"{stem}.wav"
+        for stem in PITCHED_STEMS
+        if (stems_dir / f"{stem}.wav").is_file()
+    }
+    active_stems, silent_stems = filter_active_stems_by_energy(
+        stem_paths=stem_paths,
+        active_stems=settings.stems,
+    )
+    if silent_stems:
+        logging.getLogger(__name__).info(
+            "Suppressing near-silent/bleed stems during reprocess: %s (keeping %s)",
+            silent_stems,
+            active_stems,
+        )
+
     quantized_parts = quantize_events_to_parts(
         raw_events=raw_events,
         beat_grid=beat_grid,
-        active_stems=settings.stems,
+        active_stems=active_stems,
         quantize_grid=settings.quantize_grid,
         min_velocity=settings.min_velocity,
         min_duration_ms=settings.min_duration_ms,
@@ -71,6 +89,8 @@ def run_reprocess(
         "detected_key": engrave_result.detected_key,
         "time_signature": engrave_result.time_signature,
         "total_measures": engrave_result.total_measures,
+        "active_stems": active_stems,
+        "silent_stems": silent_stems,
         "musicxml": str(engrave_result.musicxml_path),
         "sync_map": str(engrave_result.sync_map_path),
         "midi": str(midi_path),

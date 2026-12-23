@@ -21,6 +21,8 @@ DEFAULT_QUANTIZE_GRID = "1/16_triplets"
 DEFAULT_MIN_VELOCITY = 0.25
 DEFAULT_MIN_DURATION_MS = 50.0
 DEFAULT_SPLIT_POINT_MIDI = 60  # C4
+DEFAULT_MIN_STEM_RMS_RATIO = 0.05  # Skip stems < 5% (-26 dB) of loudest stem RMS
+DEFAULT_MIN_STEM_RMS_ABS = 5e-4  # Absolute near-silence floor (~-66 dBFS)
 
 QuantizeGridKey = Literal["1/8", "1/16", "1/16_triplets"]
 
@@ -404,8 +406,8 @@ def probe_audio_duration(audio_path: str | Path) -> float:
     )
 
 
-def check_audio_not_silent(wav_path: str | Path, min_rms: float = 1e-5) -> float:
-    """Return RMS energy of a WAV file and raise ValueError if completely silent."""
+def compute_audio_rms(wav_path: str | Path) -> float:
+    """Return mono-equivalent RMS energy of a WAV file (0.0 if empty/unreadable)."""
     import numpy as np
 
     path = Path(wav_path)
@@ -424,8 +426,66 @@ def check_audio_not_silent(wav_path: str | Path, min_rms: float = 1e-5) -> float
             else:
                 raise ValueError(f"Unsupported WAV sample width: {sample_width} bytes")
     if data.size == 0:
-        raise ValueError("Audio file contains zero samples.")
-    rms = float(np.sqrt(np.mean(np.square(data, dtype=np.float64))))
+        return 0.0
+    return float(np.sqrt(np.mean(np.square(data, dtype=np.float64))))
+
+
+def filter_active_stems_by_energy(
+    stem_paths: dict[str, Path],
+    active_stems: list[str] | tuple[str, ...],
+    min_rms_ratio: float = DEFAULT_MIN_STEM_RMS_RATIO,
+    min_rms_abs: float = DEFAULT_MIN_STEM_RMS_ABS,
+) -> tuple[list[str], list[str]]:
+    """Drop near-silent/bleed stems before transcription or engraving.
+
+    `basic-pitch` normalizes CQT loudness per file, so silence or Demucs bleed
+    (-30 dB to -60 dB below the main stem) would otherwise produce phantom notes.
+    Only gates stems whose WAV file actually exists on disk.
+
+    Returns `(kept_stems, silent_stems)`.
+    """
+    rms_by_stem: dict[str, float] = {}
+    for stem, wav_path in stem_paths.items():
+        path = Path(wav_path)
+        if not path.is_file():
+            continue
+        try:
+            rms_by_stem[stem] = compute_audio_rms(path)
+        except Exception:
+            continue
+
+    if not rms_by_stem:
+        return list(active_stems), []
+
+    max_rms = max(rms_by_stem.values())
+    if max_rms <= 0.0:
+        return list(active_stems), []
+
+    kept: list[str] = []
+    silent: list[str] = []
+    for stem in active_stems:
+        if stem not in rms_by_stem:
+            kept.append(stem)
+            continue
+        rms = rms_by_stem[stem]
+        if rms < min_rms_abs or (rms / max_rms) < min_rms_ratio:
+            silent.append(stem)
+        else:
+            kept.append(stem)
+
+    # Safety fallback: never drop every active stem.
+    if not kept:
+        return list(active_stems), []
+    return kept, silent
+
+
+def check_audio_not_silent(wav_path: str | Path, min_rms: float = 1e-5) -> float:
+    """Return RMS energy of a WAV file and raise ValueError if completely silent."""
+    rms = compute_audio_rms(wav_path)
+    if rms == 0.0:
+        path = Path(wav_path)
+        if path.stat().st_size == 0:
+            raise ValueError("Audio file contains zero samples.")
     if rms < min_rms:
         raise ValueError(
             f"Audio appears to be silent (RMS={rms:.2e} < {min_rms:.2e}). "

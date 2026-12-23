@@ -229,6 +229,278 @@ def _apply_enharmonic_spelling(part, detected_key) -> None:
     _ = pitch
 
 
+_CLEAN_NOTE_DURS: tuple[Fraction, ...] = (
+    Fraction(4, 1),
+    Fraction(3, 1),
+    Fraction(2, 1),
+    Fraction(3, 2),
+    Fraction(1, 1),
+    Fraction(3, 4),
+    Fraction(2, 3),
+    Fraction(1, 2),
+    Fraction(1, 3),
+    Fraction(1, 4),
+)
+_CLEAN_NOTE_DUR_SET: set[Fraction] = set(_CLEAN_NOTE_DURS)
+_MAX_VOICES_PER_STAFF = 2
+
+
+def _to_exact_ql(value) -> Fraction:
+    """Convert a music21 offset/quarterLength (float or Fraction) to an exact Fraction."""
+    if isinstance(value, Fraction):
+        return value
+    return Fraction(float(value)).limit_denominator(12)
+
+
+def _split_to_clean_durations(
+    local_start: Fraction,
+    local_end: Fraction,
+    outer_tie: str | None,
+) -> list[tuple[Fraction, Fraction, str | None]]:
+    """Split a measure-local span `[local_start, local_end)` into standard notehead durations.
+
+    Avoids non-standard durations (e.g. `5/3`, `5/4`, `7/4`, `11/4`) that cause music21
+    to invent bogus tuplets such as `6:5`, `5:4`, or `12:7`.
+    """
+    total = local_end - local_start
+    if total <= 0:
+        return []
+    if total in _CLEAN_NOTE_DUR_SET:
+        return [(local_start, local_end, outer_tie)]
+
+    # Split a triplet-offset note crossing an integer beat so thirds stay within one beat.
+    pieces: list[tuple[Fraction, Fraction]] = []
+    cur = local_start
+    while cur < local_end:
+        rem = local_end - cur
+        if rem in _CLEAN_NOTE_DUR_SET:
+            pieces.append((cur, local_end))
+            break
+        if cur.denominator == 3:
+            next_beat = Fraction(cur.numerator // 3 + 1, 1)
+            if next_beat < local_end:
+                step = next_beat - cur
+                pieces.append((cur, next_beat))
+                cur = next_beat
+                continue
+        # Otherwise pick the largest clean duration <= remaining with matching grid feel.
+        use_thirds = (cur.denominator == 3 or rem.denominator == 3)
+        chosen: Fraction | None = None
+        for cand in _CLEAN_NOTE_DURS:
+            if cand > rem:
+                continue
+            if not use_thirds and cand.denominator == 3:
+                continue
+            chosen = cand
+            break
+        if chosen is None:
+            # Final fallback: take largest <= rem or remainder itself if < 1/4.
+            for cand in _CLEAN_NOTE_DURS:
+                if cand <= rem:
+                    chosen = cand
+                    break
+            if chosen is None:
+                pieces.append((cur, local_end))
+                break
+        pieces.append((cur, cur + chosen))
+        cur += chosen
+
+    if len(pieces) == 1:
+        return [(pieces[0][0], pieces[0][1], outer_tie)]
+
+    out: list[tuple[Fraction, Fraction, str | None]] = []
+    had_start = outer_tie in ("stop", "continue")
+    needs_end = outer_tie in ("start", "continue")
+    for idx, (s, e) in enumerate(pieces):
+        is_first = idx == 0
+        is_last = idx == len(pieces) - 1
+        t_left = had_start if is_first else True
+        t_right = needs_end if is_last else True
+        if t_left and t_right:
+            t_type = "continue"
+        elif t_right:
+            t_type = "start"
+        elif t_left:
+            t_type = "stop"
+        else:
+            t_type = None
+        out.append((s, e, t_type))
+    return out
+
+
+def _collapse_measure_chords(
+    segments: list[tuple[Fraction, Fraction, int, int, str | None]],
+    bar_ql: Fraction,
+) -> list[dict]:
+    """Group simultaneous notes in one measure into chord attacks.
+
+    Notes sharing `(local_start, tie_group)` merge into one chord so slight basic-pitch
+    duration differences on a struck piano chord do not fracture into extra voices or
+    overflow the measure. `tie_type` continuity is strictly preserved per pitch.
+    """
+    # Step 1: deduplicate identical `(start, pitch)` keeping the longest / loudest note.
+    dedup: dict[tuple[Fraction, int], tuple[Fraction, int, str | None]] = {}
+    for s, e, pitch_midi, vel, t_type in segments:
+        if e <= s:
+            continue
+        key = (s, pitch_midi)
+        prev = dedup.get(key)
+        if prev is None or (e - s, vel) > (prev[0] - s, prev[1]):
+            dedup[key] = (e, vel, t_type)
+
+    # Step 2: group by `(local_start, is_continuation)` so tied carry-overs stay separate
+    # from fresh attacks, and pick the dominant duration for same-onset fresh chord tones.
+    groups: dict[tuple[Fraction, bool], list[tuple[Fraction, int, int, str | None]]] = {}
+    for (s, pitch_midi), (e, vel, t_type) in sorted(dedup.items()):
+        is_cont = t_type in ("stop", "continue")
+        groups.setdefault((s, is_cont), []).append((e, pitch_midi, vel, t_type))
+
+    events: list[dict] = []
+    for (s, _is_cont), items in sorted(groups.items()):
+        # Group further by exact `(end, tie_type)` if any pitch has an outgoing/incoming tie;
+        # otherwise merge all simultaneous untied chord tones using their max duration.
+        if any(t_type is not None for _e, _p, _v, t_type in items):
+            by_end_tie: dict[tuple[Fraction, str | None], list[tuple[int, int]]] = {}
+            for e, pitch_midi, vel, t_type in items:
+                by_end_tie.setdefault((e, t_type), []).append((pitch_midi, vel))
+            for (e, t_type), pv in sorted(
+                by_end_tie.items(), key=lambda kv: (kv[0][0], kv[0][1] or "")
+            ):
+                pitches = sorted({p for p, _v in pv})
+                max_vel = max(v for _p, v in pv)
+                events.append(
+                    {
+                        "start": s,
+                        "end": min(bar_ql, e),
+                        "pitches": pitches,
+                        "vel": max_vel,
+                        "tie": t_type,
+                    }
+                )
+        else:
+            pitches = sorted({p for _e, p, _v, _t in items})
+            max_vel = max(v for _e, _p, v, _t in items)
+            max_end = min(bar_ql, max(e for e, _p, _v, _t in items))
+            events.append(
+                {
+                    "start": s,
+                    "end": max_end,
+                    "pitches": pitches,
+                    "vel": max_vel,
+                    "tie": None,
+                }
+            )
+
+    events.sort(key=lambda ev: (ev["start"], -(ev["end"] - ev["start"]), -max(ev["pitches"])))
+    return events
+
+
+def _pack_measure_voices(
+    events: list[dict],
+    bar_ql: Fraction,
+    max_voices: int = _MAX_VOICES_PER_STAFF,
+) -> list[list[dict]]:
+    """Pack measure events into at most `max_voices` strictly non-overlapping voices.
+
+    When a second voice is needed (e.g. dotted-half bass pedal under a beat-2 chord),
+    the longer/lower line stays unbroken in Voice 2 and the upper moving line sits in
+    Voice 1. Rare 3rd-voice overlaps are truncated cleanly so no measure ever overflows.
+    """
+    if not events:
+        return []
+
+    voices: list[list[dict]] = []
+    for ev in events:
+        s: Fraction = ev["start"]
+        placed = False
+
+        # Try fitting into an existing voice whose last event ends at or before `s`.
+        for v_idx, v_evs in enumerate(voices):
+            if v_evs[-1]["end"] <= s:
+                v_evs.append(dict(ev))
+                placed = True
+                break
+        if placed:
+            continue
+
+        # Open a new voice up to max_voices.
+        if len(voices) < max_voices:
+            voices.append([dict(ev)])
+            continue
+
+        # Both voices are occupied at `s`: merge into the voice whose note started at `s`
+        # or truncate the earliest/shortest note ending past `s` to keep duration == bar_ql.
+        same_start_idx = next(
+            (idx for idx, v_evs in enumerate(voices) if v_evs[-1]["start"] == s),
+            None,
+        )
+        if same_start_idx is not None:
+            target = voices[same_start_idx][-1]
+            target["pitches"] = sorted(set(target["pitches"]) | set(ev["pitches"]))
+            target["vel"] = max(target["vel"], ev["vel"])
+            if target["tie"] == ev["tie"]:
+                target["end"] = max(target["end"], ev["end"])
+            continue
+
+        # Truncate whichever active tail has the smaller duration (preserving long pedals).
+        victim_idx = min(
+            range(len(voices)),
+            key=lambda idx: (voices[idx][-1]["end"] - voices[idx][-1]["start"], -idx),
+        )
+        victim = voices[victim_idx][-1]
+        if victim["start"] < s:
+            victim["end"] = s
+            if victim["tie"] == "start":
+                victim["tie"] = None
+            elif victim["tie"] == "continue":
+                victim["tie"] = "stop"
+            voices[victim_idx].append(dict(ev))
+        else:
+            # Same start edge fallback: merge pitches.
+            victim["pitches"] = sorted(set(victim["pitches"]) | set(ev["pitches"]))
+            victim["vel"] = max(victim["vel"], ev["vel"])
+
+    # Sort voices so Voice 1 holds the higher average pitch (stems up) and Voice 2 the lower (stems down).
+    if len(voices) > 1:
+        def avg_pitch(v_evs: list[dict]) -> float:
+            vals = [p for e in v_evs for p in e["pitches"]]
+            return sum(vals) / len(vals) if vals else 0.0
+
+        voices.sort(key=avg_pitch, reverse=True)
+
+    return voices
+
+
+def _append_event_or_rest(container, start: Fraction, end: Fraction, ev: dict | None, stem_dir: str | None) -> None:
+    """Append clean-duration Note/Chord or visible Rest segments spanning `[start, end)`."""
+    from music21 import chord, note, tie  # type: ignore
+
+    tie_val = ev["tie"] if ev is not None else None
+    pieces = _split_to_clean_durations(start, end, tie_val)
+    for seg_s, seg_e, seg_tie in pieces:
+        dur = seg_e - seg_s
+        if dur <= 0:
+            continue
+        if ev is None:
+            r = note.Rest(quarterLength=dur)
+            r.style.hideObjectOnPrint = False
+            container.insert(seg_s, r)
+            continue
+
+        pitches = ev["pitches"]
+        if len(pitches) == 1:
+            elem = note.Note(pitches[0])
+        else:
+            elem = chord.Chord(pitches)
+        elem.quarterLength = dur
+        elem.volume.velocity = ev["vel"]
+        if seg_tie is not None:
+            elem.tie = tie.Tie(seg_tie)
+        if stem_dir is not None:
+            elem.stemDirection = stem_dir
+        container.insert(seg_s, elem)
+
+
 def _format_part(
     raw_part,
     clef_obj,
@@ -239,91 +511,129 @@ def _format_part(
     include_tempo: bool = False,
     inst_obj=None,
 ):
-    """Apply CRITICAL music21 guardrails in exact order:
-    1. Explicitly insert TimeSignature, KeySignature, Clef at Measure 1.
-    2. Run makeMeasures() -> makeTies() -> makeBeams() -> makeAccidentals().
+    """Build strictly valid measures with <=2 non-overlapping voices, visible rests, and clean accidentals.
+
+    Guarantees:
+    1. Every voice in every measure sums to exactly `bar_ql` (zero measure overflows in MusicXML).
+    2. Measure 1 explicitly contains TimeSignature, KeySignature, and Clef (plus Tempo on Part 1).
+    3. Rests are explicitly visible (`hideObjectOnPrint = False`).
+    4. Spurious natural accidentals injected by `note.Note(midi)` are cleared via `overrideStatus=True`.
     """
     from music21 import key, meter, note, stream, tempo  # type: ignore
 
     ts = meter.TimeSignature(time_sig_str)
-    ks = key.KeySignature(key_obj.sharps)
-    bar_ql = float(ts.barDuration.quarterLength)
-    target_ql = max(bar_ql, math.ceil(total_ql / bar_ql) * bar_ql)
+    bar_ql = _to_exact_ql(ts.barDuration.quarterLength)
+    total_ql_exact = max(bar_ql, _to_exact_ql(total_ql))
+    num_measures = max(1, int(math.ceil(float(total_ql_exact / bar_ql))))
 
-    working = stream.PartStaff(id=raw_part.id) if isinstance(raw_part, stream.PartStaff) else stream.Part(id=raw_part.id)
-    working.partName = raw_part.partName
-
-    if inst_obj is not None:
-        working.insert(0.0, inst_obj)
-    working.insert(0.0, clef_obj)
-    working.insert(0.0, ts)
-    working.insert(0.0, ks)
-    if include_tempo:
-        working.insert(0.0, tempo.MetronomeMark(number=round(float(bpm), 1)))
-
+    # Slice every raw note across measure boundaries into exact rational segments.
+    by_measure: list[list[tuple[Fraction, Fraction, int, int, str | None]]] = [
+        [] for _ in range(num_measures)
+    ]
     for elem in raw_part.recurse().notes:
-        working.insert(float(elem.offset), elem)
+        abs_start = _to_exact_ql(max(0.0, float(elem.offset)))
+        dur = _to_exact_ql(float(elem.quarterLength))
+        if dur <= 0:
+            continue
+        abs_end = abs_start + dur
+        vel = int(elem.volume.velocity) if elem.volume and elem.volume.velocity is not None else 90
+        pitches = [int(p.midi) for p in elem.pitches] if elem.isChord else [int(elem.pitch.midi)]
 
-    # Pad to consistent final measure length so barlines align across every staff.
-    current_end = float(working.highestTime)
-    if current_end < target_ql - 1e-4:
-        gap = target_ql - current_end
-        rest = note.Rest(quarterLength=gap)
-        working.insert(current_end, rest)
+        first_m = int(abs_start // bar_ql)
+        last_m = int((abs_end - Fraction(1, 1000)) // bar_ql)
+        if first_m >= num_measures:
+            continue
+        last_m = min(last_m, num_measures - 1)
 
-    # Step 1: makeMeasures()
-    measured = working.makeMeasures(inPlace=False)
-    if isinstance(raw_part, stream.PartStaff) and not isinstance(measured, stream.PartStaff):
-        converted = stream.PartStaff(id=raw_part.id)
-        converted.partName = raw_part.partName
-        for m in measured:
-            converted.append(m)
-        measured = converted
-    measured.id = raw_part.id
-    measured.partName = raw_part.partName
-
-    # Explicitly guarantee Clef, KeySignature, and TimeSignature live inside Measure 1.
-    measures = list(measured.getElementsByClass(stream.Measure))
-    if not measures:
-        m1 = stream.Measure(number=1)
-        m1.insert(0.0, note.Rest(quarterLength=bar_ql))
-        measured.insert(0.0, m1)
-        measures = [m1]
-
-    m1 = measures[0]
-    if not m1.getElementsByClass(meter.TimeSignature):
-        m1.insert(0.0, meter.TimeSignature(time_sig_str))
-    if not m1.getElementsByClass(key.KeySignature):
-        m1.insert(0.0, key.KeySignature(key_obj.sharps))
-    if not m1.getElementsByClass(type(clef_obj)):
-        m1.insert(0.0, clef_obj)
-    if include_tempo and not m1.getElementsByClass(tempo.MetronomeMark):
-        m1.insert(0.0, tempo.MetronomeMark(number=round(float(bpm), 1)))
-
-    # Ensure trailing measures match target count cleanly.
-    expected_measures = max(1, int(round(target_ql / bar_ql)))
-    while len(measured.getElementsByClass(stream.Measure)) < expected_measures:
-        next_num = len(measured.getElementsByClass(stream.Measure)) + 1
-        m_pad = stream.Measure(number=next_num)
-        m_pad.insert(0.0, note.Rest(quarterLength=bar_ql))
-        measured.append(m_pad)
-
-    # Step 2: makeTies()
-    measured.makeTies(inPlace=True)
-
-    # Step 3: makeBeams() (defensive per-measure fallback for irregular tuplets)
-    try:
-        measured.makeBeams(inPlace=True)
-    except Exception as exc:
-        logger.warning("Full-part makeBeams failed on '%s' (%s); applying per-measure", raw_part.id, exc)
-        for m in measured.getElementsByClass(stream.Measure):
-            try:
-                m.makeBeams(inPlace=True)
-            except Exception:
+        span_count = last_m - first_m + 1
+        for m_idx in range(first_m, last_m + 1):
+            m_start = bar_ql * m_idx
+            m_end = m_start + bar_ql
+            seg_s = max(abs_start, m_start) - m_start
+            seg_e = min(abs_end, m_end) - m_start
+            if seg_e <= seg_s:
                 continue
+            if span_count == 1:
+                t_type = None
+            elif m_idx == first_m:
+                t_type = "start"
+            elif m_idx == last_m:
+                t_type = "stop"
+            else:
+                t_type = "continue"
+            for pitch_midi in pitches:
+                by_measure[m_idx].append((seg_s, seg_e, pitch_midi, vel, t_type))
 
-    # Step 4: makeAccidentals()
-    measured.makeAccidentals(inPlace=True)
+    measured = stream.PartStaff(id=raw_part.id) if isinstance(raw_part, stream.PartStaff) else stream.Part(id=raw_part.id)
+    measured.partName = raw_part.partName
+    if inst_obj is not None:
+        measured.insert(0.0, inst_obj)
+
+    for m_idx in range(num_measures):
+        m = stream.Measure(number=m_idx + 1)
+        if m_idx == 0:
+            m.insert(0.0, clef_obj)
+            m.insert(0.0, meter.TimeSignature(time_sig_str))
+            m.insert(0.0, key.KeySignature(key_obj.sharps))
+            if include_tempo:
+                m.insert(0.0, tempo.MetronomeMark(number=round(float(bpm), 1)))
+
+        chord_events = _collapse_measure_chords(by_measure[m_idx], bar_ql)
+        voices_data = _pack_measure_voices(chord_events, bar_ql, max_voices=_MAX_VOICES_PER_STAFF)
+
+        if not voices_data:
+            whole_rest = note.Rest(quarterLength=bar_ql)
+            whole_rest.style.hideObjectOnPrint = False
+            m.insert(0.0, whole_rest)
+        elif len(voices_data) == 1:
+            cursor = Fraction(0)
+            for ev in voices_data[0]:
+                if ev["start"] > cursor:
+                    _append_event_or_rest(m, cursor, ev["start"], None, None)
+                _append_event_or_rest(m, ev["start"], ev["end"], ev, None)
+                cursor = ev["end"]
+            if cursor < bar_ql:
+                _append_event_or_rest(m, cursor, bar_ql, None, None)
+        else:
+            for v_idx, v_evs in enumerate(voices_data):
+                voice = stream.Voice(id=str(v_idx + 1))
+                stem_dir = "up" if v_idx == 0 else "down"
+                cursor = Fraction(0)
+                for ev in v_evs:
+                    if ev["start"] > cursor:
+                        _append_event_or_rest(voice, cursor, ev["start"], None, None)
+                    _append_event_or_rest(voice, ev["start"], ev["end"], ev, stem_dir)
+                    cursor = ev["end"]
+                if cursor < bar_ql:
+                    _append_event_or_rest(voice, cursor, bar_ql, None, None)
+                m.insert(0.0, voice)
+
+        measured.append(m)
+
+    # Respell enharmonics for the detected key before computing accidental display flags.
+    _apply_enharmonic_spelling(measured, key_obj)
+
+    # Clear explicit `Accidental('natural')` objects created by `note.Note(midi)` before
+    # calling `makeAccidentals`; in music21 v10.x leaving them causes every diatonic note
+    # from measure 2 onward to render a spurious natural sign.
+    for el in measured.recurse().notes:
+        pitches = el.pitches if el.isChord else (el.pitch,)
+        for p in pitches:
+            if p.accidental is not None and p.accidental.alter == 0:
+                p.accidental = None
+
+    # Compute beaming per voice (clean non-overlapping streams never break beam pairing).
+    for m in measured.getElementsByClass(stream.Measure):
+        voices = list(m.getElementsByClass(stream.Voice))
+        targets = voices if voices else [m]
+        for tgt in targets:
+            try:
+                tgt.makeBeams(inPlace=True)
+            except Exception as exc:
+                logger.debug("makeBeams skipped on '%s' m.%s: %s", raw_part.id, m.number, exc)
+
+    # Recompute accidentals cleanly (adds real cancellations/sharps/flats only where needed).
+    measured.makeAccidentals(overrideStatus=True, inPlace=True)
 
     return measured
 
@@ -388,85 +698,113 @@ def prepare_score_and_sync_map(
     ]
     detected_key, key_label = _detect_global_key(non_empty_parts)
 
-    for raw_p in (vocals_clean, other_treble_raw, other_bass_raw, bass_clean):
-        _apply_enharmonic_spelling(raw_p, detected_key)
+    has_vocals = sum(1 for _ in vocals_clean.recurse().notes) > 0
+    has_bass = sum(1 for _ in bass_clean.recurse().notes) > 0
+    has_other = (
+        sum(1 for _ in other_treble_raw.recurse().notes) > 0
+        or sum(1 for _ in other_bass_raw.recurse().notes) > 0
+    )
+    # Keep at least the Piano grand staff if every input stem is empty.
+    if not (has_vocals or has_bass or has_other):
+        has_other = True
 
     ts = meter.TimeSignature(beat_grid.time_signature)
     bar_ql = float(ts.barDuration.quarterLength)
     max_note_end = max(
-        (float(p.highestTime) for p in (vocals_clean, other_treble_raw, other_bass_raw, bass_clean)),
+        (float(p.highestTime) for p in non_empty_parts),
         default=bar_ql,
     )
     beat_grid_ql = float(max(len(beat_grid.beats_sec) - 1, 0))
     total_ql = max(bar_ql, max_note_end, min(beat_grid_ql, max_note_end + bar_ql))
 
-    vocals_part = _format_part(
-        raw_part=vocals_clean,
-        clef_obj=clef.TrebleClef(),
-        key_obj=detected_key,
-        time_sig_str=beat_grid.time_signature,
-        bpm=beat_grid.bpm,
-        total_ql=total_ql,
-        include_tempo=True,
-        inst_obj=instrument.Vocalist(),
-    )
-    other_treble_part = _format_part(
-        raw_part=other_treble_raw,
-        clef_obj=clef.TrebleClef(),
-        key_obj=detected_key,
-        time_sig_str=beat_grid.time_signature,
-        bpm=beat_grid.bpm,
-        total_ql=total_ql,
-        include_tempo=False,
-        inst_obj=instrument.Piano(),
-    )
-    other_bass_part = _format_part(
-        raw_part=other_bass_raw,
-        clef_obj=clef.BassClef(),
-        key_obj=detected_key,
-        time_sig_str=beat_grid.time_signature,
-        bpm=beat_grid.bpm,
-        total_ql=total_ql,
-        include_tempo=False,
-        inst_obj=instrument.Piano(),
-    )
-    bass_part = _format_part(
-        raw_part=bass_clean,
-        clef_obj=clef.BassClef(),
-        key_obj=detected_key,
-        time_sig_str=beat_grid.time_signature,
-        bpm=beat_grid.bpm,
-        total_ql=total_ql,
-        include_tempo=False,
-        inst_obj=instrument.ElectricBass(),
-    )
+    is_solo_piano = has_other and not has_vocals and not has_bass
+    other_label = "Piano" if is_solo_piano else "Other"
+    if is_solo_piano:
+        other_treble_raw.partName = other_label
+        other_bass_raw.partName = other_label
+
+    formatted_parts = []
+    grand_staff_pair = None
+    tempo_assigned = False
+
+    if has_vocals:
+        vocals_part = _format_part(
+            raw_part=vocals_clean,
+            clef_obj=clef.TrebleClef(),
+            key_obj=detected_key,
+            time_sig_str=beat_grid.time_signature,
+            bpm=beat_grid.bpm,
+            total_ql=total_ql,
+            include_tempo=not tempo_assigned,
+            inst_obj=instrument.Vocalist(),
+        )
+        formatted_parts.append(vocals_part)
+        tempo_assigned = True
+
+    if has_other:
+        other_treble_part = _format_part(
+            raw_part=other_treble_raw,
+            clef_obj=clef.TrebleClef(),
+            key_obj=detected_key,
+            time_sig_str=beat_grid.time_signature,
+            bpm=beat_grid.bpm,
+            total_ql=total_ql,
+            include_tempo=not tempo_assigned,
+            inst_obj=instrument.Piano(),
+        )
+        tempo_assigned = True
+        other_bass_part = _format_part(
+            raw_part=other_bass_raw,
+            clef_obj=clef.BassClef(),
+            key_obj=detected_key,
+            time_sig_str=beat_grid.time_signature,
+            bpm=beat_grid.bpm,
+            total_ql=total_ql,
+            include_tempo=False,
+            inst_obj=instrument.Piano(),
+        )
+        formatted_parts.extend([other_treble_part, other_bass_part])
+        grand_staff_pair = (other_treble_part, other_bass_part)
+
+    if has_bass:
+        bass_part = _format_part(
+            raw_part=bass_clean,
+            clef_obj=clef.BassClef(),
+            key_obj=detected_key,
+            time_sig_str=beat_grid.time_signature,
+            bpm=beat_grid.bpm,
+            total_ql=total_ql,
+            include_tempo=not tempo_assigned,
+            inst_obj=instrument.ElectricBass(),
+        )
+        formatted_parts.append(bass_part)
+        tempo_assigned = True
 
     score = stream.Score()
     score.metadata = metadata.Metadata()
     score.metadata.title = title
     score.metadata.composer = "Song-to-Notes MVP"
 
-    score.insert(0.0, vocals_part)
-    score.insert(0.0, other_treble_part)
-    score.insert(0.0, other_bass_part)
-    score.insert(0.0, bass_part)
+    for p in formatted_parts:
+        score.insert(0.0, p)
 
     # Group `other` treble and bass staves into a braced piano Grand Staff.
-    grand_staff_group = layout.StaffGroup(
-        [other_treble_part, other_bass_part],
-        name="Other",
-        abbreviation="Pno.",
-        symbol="brace",
-        barTogether=True,
-    )
-    score.insert(0.0, grand_staff_group)
+    if grand_staff_pair is not None:
+        grand_staff_group = layout.StaffGroup(
+            list(grand_staff_pair),
+            name=other_label,
+            abbreviation="Pno.",
+            symbol="brace",
+            barTogether=True,
+        )
+        score.insert(0.0, grand_staff_group)
 
     musicxml_path = out_dir / "score.musicxml"
     score.write("musicxml", fp=str(musicxml_path))
 
     total_measures = max(
         len(list(p.getElementsByClass(stream.Measure)))
-        for p in (vocals_part, other_treble_part, other_bass_part, bass_part)
+        for p in formatted_parts
     )
     sync_map = build_sync_map(beat_grid=beat_grid, total_measures=total_measures)
     sync_map_path = sync_map.save(out_dir / "sync_map.json")
