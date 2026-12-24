@@ -16,6 +16,7 @@ from .common import (
     DEFAULT_STEMS,
     MAX_DURATION_SEC,
     check_audio_not_silent,
+    compute_audio_rms,
     ensure_ffmpeg_on_path,
     find_ffmpeg,
     find_ffprobe,
@@ -369,6 +370,54 @@ class AudioSeparatorEngine:
                 f"Source separation finished but expected stems are missing: {missing}"
             )
         return stem_paths
+
+
+def detect_solo_instrument_bypass(
+    input_std_path: str | Path,
+    stem_paths: dict[str, Path],
+    vocals_max_ratio: float = 0.015,
+    drums_max_ratio: float = 0.02,
+    min_other_ratio: float = 0.80,
+) -> bool:
+    """Detect solo-instrument recordings (e.g. solo piano) after separation.
+
+    When `vocals` and `drums` contain near-zero energy and `other` holds nearly the
+    entire signal, transcribing directly from `input_std.wav` avoids Demucs bass-bleed
+    loss (typically ~5-10% RMS on solo piano) and high-harmonic smearing.
+    """
+    in_path = Path(input_std_path)
+    other_path = stem_paths.get("other")
+    if not in_path.is_file() or other_path is None or not Path(other_path).is_file():
+        return False
+
+    try:
+        in_rms = compute_audio_rms(in_path)
+        if in_rms <= 1e-5:
+            return False
+        other_rms = compute_audio_rms(other_path)
+        vocals_rms = compute_audio_rms(stem_paths["vocals"]) if "vocals" in stem_paths and Path(stem_paths["vocals"]).is_file() else 0.0
+        drums_rms = compute_audio_rms(stem_paths["drums"]) if "drums" in stem_paths and Path(stem_paths["drums"]).is_file() else 0.0
+    except Exception:
+        logger.debug("Solo-instrument bypass RMS probe failed", exc_info=True)
+        return False
+
+    other_ratio = other_rms / in_rms
+    vocals_ratio = vocals_rms / in_rms
+    drums_ratio = drums_rms / in_rms
+    is_solo = (
+        other_ratio >= min_other_ratio
+        and vocals_ratio < vocals_max_ratio
+        and drums_ratio < drums_max_ratio
+    )
+    if is_solo:
+        logger.info(
+            "Detected solo-instrument mix (other=%.1f%%, vocals=%.2f%%, drums=%.2f%% of input RMS); "
+            "using full standardized mix for transcription to avoid Demucs bleed.",
+            other_ratio * 100.0,
+            vocals_ratio * 100.0,
+            drums_ratio * 100.0,
+        )
+    return is_solo
 
 
 def run_separation(

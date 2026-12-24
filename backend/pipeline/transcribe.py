@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
+import subprocess
 import tempfile
 from pathlib import Path
 from typing import Protocol
@@ -140,6 +142,175 @@ class BasicPitchOnnxTranscriber:
         return events
 
 
+class TranskunTranscriber:
+    """Dedicated PyTorch piano AMT backend wrapping `transkun` (SOTA on MAESTRO)."""
+
+    def __init__(self, device: str | None = None) -> None:
+        self.device = device
+
+    def _resolve_device(self) -> str:
+        if self.device:
+            return self.device
+        try:
+            import torch  # type: ignore
+
+            return "cuda" if torch.cuda.is_available() else "cpu"
+        except ImportError:
+            return "cpu"
+
+    def transcribe_stem(
+        self,
+        wav_path: Path,
+        onset_threshold: float = DEFAULT_ONSET_THRESHOLD,
+        frame_threshold: float = DEFAULT_FRAME_THRESHOLD,
+        minimum_note_length_ms: float = DEFAULT_MINIMUM_NOTE_LENGTH_MS,
+        raw_midi_out: Path | None = None,
+    ) -> list[NoteEvent]:
+        transkun_bin = shutil.which("transkun")
+        if not transkun_bin:
+            raise RuntimeError(
+                "Missing dependency 'transkun'. Install optional piano AMT extra "
+                "(`pip install transkun`) to use the Transkun piano transcriber."
+            )
+
+        device = self._resolve_device()
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            midi_tmp = Path(raw_midi_out) if raw_midi_out is not None else (Path(tmp_dir) / "transkun.mid")
+            midi_tmp.parent.mkdir(parents=True, exist_ok=True)
+            cmd = [transkun_bin, str(wav_path), str(midi_tmp), "--device", device]
+            logger.info("Running Transkun piano AMT: %s", " ".join(cmd))
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if proc.returncode != 0 or not midi_tmp.is_file():
+                raise RuntimeError(
+                    f"Transkun transcription failed (exit {proc.returncode}): "
+                    f"{proc.stderr.strip() or proc.stdout.strip()}"
+                )
+            return _load_midi_note_events(midi_tmp, minimum_note_length_ms=minimum_note_length_ms)
+
+
+class PianoTranscriptionInferenceTranscriber:
+    """Dedicated PyTorch piano AMT backend wrapping ByteDance `piano_transcription_inference`.
+
+    Explicitly models sustain pedal and produces crisp velocity + note offsets.
+    """
+
+    def __init__(self, device: str | None = None, checkpoint_path: str | None = None) -> None:
+        self.device = device
+        self.checkpoint_path = checkpoint_path
+        self._transcriptor = None
+
+    def _ensure_model(self):
+        if self._transcriptor is not None:
+            return self._transcriptor
+        try:
+            import torch  # type: ignore
+            from piano_transcription_inference import PianoTranscription  # type: ignore
+        except ImportError as exc:
+            raise RuntimeError(
+                "Missing dependency 'piano-transcription-inference'. Install optional piano AMT "
+                "extra (`pip install piano-transcription-inference`) to use the ByteDance backend."
+            ) from exc
+
+        device = self.device or ("cuda" if torch.cuda.is_available() else "cpu")
+        logger.info("Loading ByteDance PianoTranscription model on device=%s", device)
+        self._transcriptor = PianoTranscription(
+            device=device,
+            checkpoint_path=self.checkpoint_path,
+        )
+        return self._transcriptor
+
+    def transcribe_stem(
+        self,
+        wav_path: Path,
+        onset_threshold: float = DEFAULT_ONSET_THRESHOLD,
+        frame_threshold: float = DEFAULT_FRAME_THRESHOLD,
+        minimum_note_length_ms: float = DEFAULT_MINIMUM_NOTE_LENGTH_MS,
+        raw_midi_out: Path | None = None,
+    ) -> list[NoteEvent]:
+        model = self._ensure_model()
+        from piano_transcription_inference import load_audio, sample_rate  # type: ignore
+
+        audio, _ = load_audio(str(wav_path), sr=sample_rate, mono=True)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            midi_tmp = Path(raw_midi_out) if raw_midi_out is not None else (Path(tmp_dir) / "bytedance.mid")
+            midi_tmp.parent.mkdir(parents=True, exist_ok=True)
+            model.transcribe(audio, str(midi_tmp))
+            if not midi_tmp.is_file():
+                raise RuntimeError("ByteDance piano transcription produced no MIDI output.")
+            return _load_midi_note_events(midi_tmp, minimum_note_length_ms=minimum_note_length_ms)
+
+
+def _load_midi_note_events(
+    midi_path: Path,
+    minimum_note_length_ms: float = DEFAULT_MINIMUM_NOTE_LENGTH_MS,
+) -> list[NoteEvent]:
+    """Convert a transcribed MIDI file into sorted `NoteEvent` objects."""
+    import pretty_midi  # type: ignore
+
+    pm = pretty_midi.PrettyMIDI(str(midi_path))
+    events: list[NoteEvent] = []
+    for inst in pm.instruments:
+        if inst.is_drum:
+            continue
+        for n in inst.notes:
+            start_sec = float(n.start)
+            end_sec = float(n.end)
+            if end_sec <= start_sec:
+                continue
+            if (end_sec - start_sec) * 1000.0 < minimum_note_length_ms:
+                continue
+            events.append(
+                NoteEvent(
+                    pitch_midi=int(n.pitch),
+                    start_sec=start_sec,
+                    end_sec=end_sec,
+                    amplitude=max(0.0, min(1.0, float(n.velocity) / 127.0)),
+                )
+            )
+    events.sort(key=lambda e: (e.start_sec, e.pitch_midi))
+    return events
+
+
+def build_transcriber(
+    backend: str = "auto",
+    is_solo_piano: bool = False,
+) -> StemTranscriber:
+    """Instantiate the requested Stage 2 transcription backend.
+
+    - `basic_pitch`: Spotify basic-pitch ONNX (default for vocals/bass/mixed stems).
+    - `transkun`: Transkun PyTorch piano AMT (must be installed).
+    - `bytedance` / `piano_transcription_inference`: ByteDance piano AMT (must be installed).
+    - `auto`: prefers Transkun -> ByteDance when `is_solo_piano=True` and installed;
+      otherwise falls back cleanly to `BasicPitchOnnxTranscriber`.
+    """
+    import importlib.util
+
+    norm = (backend or "auto").strip().lower()
+    if norm in ("basic_pitch", "basic-pitch"):
+        return BasicPitchOnnxTranscriber()
+    if norm == "transkun":
+        return TranskunTranscriber()
+    if norm in ("bytedance", "piano_transcription_inference", "piano-transcription-inference"):
+        return PianoTranscriptionInferenceTranscriber()
+    if norm == "auto":
+        if is_solo_piano:
+            if shutil.which("transkun"):
+                logger.info("Auto-selected Transkun piano AMT backend for solo piano.")
+                return TranskunTranscriber()
+            if importlib.util.find_spec("piano_transcription_inference") is not None:
+                logger.info("Auto-selected ByteDance piano AMT backend for solo piano.")
+                return PianoTranscriptionInferenceTranscriber()
+            logger.info(
+                "No dedicated piano AMT backend installed (transkun / piano-transcription-inference); "
+                "falling back to basic-pitch ONNX."
+            )
+        return BasicPitchOnnxTranscriber()
+    raise ValueError(
+        f"Unsupported transcription_backend '{backend}'. "
+        "Expected one of: auto, basic_pitch, transkun, bytedance."
+    )
+
+
 def run_transcription(
     job_id: str,
     stem_paths: dict[str, Path],
@@ -152,12 +323,17 @@ def run_transcription(
     transcriber: StemTranscriber | None = None,
     min_stem_rms_ratio: float = DEFAULT_MIN_STEM_RMS_RATIO,
     min_stem_rms_abs: float = DEFAULT_MIN_STEM_RMS_ABS,
+    transcription_backend: str = "auto",
+    is_solo_piano: bool = False,
 ) -> RawEvents:
     """Execute Stage 2 on pitched stems (`vocals`, `bass`, `other`) skipping `drums` and silent stems."""
     out_dir = Path(job_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     raw_midi_dir = out_dir / "raw_midi"
-    engine = transcriber or BasicPitchOnnxTranscriber()
+    engine = transcriber or build_transcriber(
+        backend=transcription_backend,
+        is_solo_piano=is_solo_piano,
+    )
 
     gated_stems, silent_stems = filter_active_stems_by_energy(
         stem_paths=stem_paths,

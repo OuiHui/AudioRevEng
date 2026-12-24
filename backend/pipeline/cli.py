@@ -23,6 +23,7 @@ from .common import (
 )
 from .engrave_prep import prepare_score_and_sync_map
 from .export import export_midi, export_pdf
+from .meter import refine_beat_grid_meter
 from .quantize import quantize_events_to_parts, regularize_beat_grid_obj, run_beat_tracking
 from .separate import run_separation
 from .transcribe import run_transcription
@@ -57,17 +58,25 @@ def run_reprocess(
             active_stems,
         )
 
-    max_event_end = max(
-        (
-            ev.end_sec
-            for stem in active_stems
-            for ev in raw_events.stems.get(stem, [])
-            if ev.amplitude >= settings.min_velocity
-            and (ev.end_sec - ev.start_sec) * 1000.0 >= settings.min_duration_ms
-        ),
-        default=0.0,
-    )
+    active_events = [
+        ev
+        for stem in active_stems
+        for ev in raw_events.stems.get(stem, [])
+        if ev.amplitude >= settings.min_velocity
+        and (ev.end_sec - ev.start_sec) * 1000.0 >= settings.min_duration_ms
+    ]
+    max_event_end = max((ev.end_sec for ev in active_events), default=0.0)
     beat_grid = regularize_beat_grid_obj(beat_grid, target_end_sec=max_event_end)
+    beat_grid, meter_estimate = refine_beat_grid_meter(
+        beat_grid=beat_grid,
+        events=active_events,
+        time_signature_override=settings.time_signature_override,
+    )
+    beat_phase_shift = (
+        (meter_estimate.beats_per_bar - meter_estimate.phase) % meter_estimate.beats_per_bar
+        if meter_estimate.source in ("symbolic", "override") and meter_estimate.phase > 0
+        else 0
+    )
 
     quantized_parts = quantize_events_to_parts(
         raw_events=raw_events,
@@ -76,6 +85,7 @@ def run_reprocess(
         quantize_grid=settings.quantize_grid,
         min_velocity=settings.min_velocity,
         min_duration_ms=settings.min_duration_ms,
+        beat_phase_shift=beat_phase_shift,
     )
     engrave_result = prepare_score_and_sync_map(
         quantized_parts=quantized_parts,
@@ -84,6 +94,7 @@ def run_reprocess(
         split_point_midi=settings.split_point_midi,
         title=title,
         key_override=settings.key_override,
+        beat_phase_shift=beat_phase_shift,
     )
     midi_path = export_midi(engrave_result.score, out_dir / "score.mid")
 
@@ -103,6 +114,11 @@ def run_reprocess(
         "key_candidates": engrave_result.key_candidates,
         "key_override": settings.key_override,
         "time_signature": engrave_result.time_signature,
+        "time_signature_override": settings.time_signature_override,
+        "meter_source": meter_estimate.source,
+        "meter_confidence": meter_estimate.confidence,
+        "meter_phase": meter_estimate.phase,
+        "meter_scores": meter_estimate.scores,
         "total_measures": engrave_result.total_measures,
         "active_stems": active_stems,
         "silent_stems": silent_stems,
@@ -136,11 +152,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--min-duration-ms", type=float, default=DEFAULT_MIN_DURATION_MS)
     parser.add_argument("--split-point-midi", type=int, default=DEFAULT_SPLIT_POINT_MIDI)
     parser.add_argument("--key", default=None, help="Manual key override (e.g. 'D major', 'B minor')")
+    parser.add_argument(
+        "--time-signature",
+        default=None,
+        help="Manual time signature override (e.g. '3/4', '4/4', '6/8')",
+    )
     parser.add_argument("--chunk-duration", type=int, default=90)
     parser.add_argument(
         "--skip-separation",
         action="store_true",
         help="Skip Stage 1 htdemucs separation for solo-instrument or pre-isolated tracks",
+    )
+    parser.add_argument(
+        "--transcriber",
+        default="auto",
+        choices=["auto", "basic_pitch", "transkun", "bytedance"],
+        help="Stage 2 transcription backend ('auto' prefers dedicated piano AMT on solo piano)",
     )
     parser.add_argument(
         "--reprocess",
@@ -172,8 +199,10 @@ def main(argv: list[str] | None = None) -> int:
         min_duration_ms=args.min_duration_ms,
         split_point_midi=args.split_point_midi,
         key_override=args.key,
+        time_signature_override=args.time_signature,
         chunk_duration_sec=args.chunk_duration,
         skip_separation=args.skip_separation,
+        transcription_backend=args.transcriber,
     )
 
     if args.reprocess:
@@ -207,6 +236,8 @@ def main(argv: list[str] | None = None) -> int:
         onset_threshold=settings.onset_threshold,
         frame_threshold=settings.frame_threshold,
         minimum_note_length_ms=settings.min_duration_ms,
+        transcription_backend=settings.transcription_backend,
+        is_solo_piano=settings.skip_separation,
     )
     run_beat_tracking(
         full_mix_wav_path=sep.input_std_path,

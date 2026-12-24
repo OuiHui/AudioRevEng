@@ -15,7 +15,7 @@ from .storage import get_storage
 from pipeline.cli import run_reprocess
 from pipeline.common import DEFAULT_STEMS, PipelineSettings
 from pipeline.quantize import run_beat_tracking
-from pipeline.separate import run_separation
+from pipeline.separate import detect_solo_instrument_bypass, run_separation
 from pipeline.transcribe import run_transcription
 
 logger = logging.getLogger(__name__)
@@ -190,15 +190,31 @@ def execute_full_pipeline(job_id: str) -> dict[str, Any]:
         )
 
         # Stage 2: Polyphonic Transcription (basic-pitch ONNX)
+        # If separation revealed a solo instrument (near-zero vocals & drums), transcribe
+        # directly from input_std.wav to avoid Demucs bass-bleed and transient smearing.
+        tx_stem_paths = sep_result.stem_paths
+        tx_active_stems = list(pipeline_settings.stems)
+        is_solo_piano = pipeline_settings.skip_separation
+        if not pipeline_settings.skip_separation and detect_solo_instrument_bypass(
+            sep_result.input_std_path, sep_result.stem_paths
+        ):
+            tx_stem_paths = {"other": sep_result.input_std_path}
+            tx_active_stems = ["other"]
+            pipeline_settings.stems = ["other"]
+            artifacts["solo_bypass_applied"] = True
+            is_solo_piano = True
+
         _update_job(job_id, status=JobStatus.TRANSCRIBING, progress_pct=40)
         raw_events = run_transcription(
             job_id=job_id,
-            stem_paths=sep_result.stem_paths,
+            stem_paths=tx_stem_paths,
             job_dir=job_dir,
-            active_stems=pipeline_settings.stems,
+            active_stems=tx_active_stems,
             onset_threshold=pipeline_settings.onset_threshold,
             frame_threshold=pipeline_settings.frame_threshold,
             minimum_note_length_ms=pipeline_settings.min_duration_ms,
+            transcription_backend=pipeline_settings.transcription_backend,
+            is_solo_piano=is_solo_piano,
         )
         artifacts["raw_events"] = "raw_events.json"
         _update_job(job_id, progress_pct=65, artifacts_json=artifacts)
@@ -290,9 +306,9 @@ def execute_reprocess_score(job_id: str, new_settings: dict[str, Any]) -> dict[s
             raise ValueError(f"Job '{job_id}' not found.")
         merged = dict(job.settings_json or {})
         for key, value in new_settings.items():
-            if key == "key_override":
+            if key in ("key_override", "time_signature_override"):
                 cleaned = str(value).strip() if value is not None else ""
-                merged["key_override"] = cleaned or None
+                merged[key] = cleaned or None
             elif key == "preset":
                 cleaned = str(value).strip() if value is not None else ""
                 merged["preset"] = cleaned or None

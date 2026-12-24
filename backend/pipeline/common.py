@@ -203,11 +203,13 @@ class PipelineSettings:
     min_duration_ms: float = DEFAULT_MIN_DURATION_MS
     split_point_midi: int = DEFAULT_SPLIT_POINT_MIDI
     key_override: str | None = None
+    time_signature_override: str | None = None
     preset: str | None = None
     onset_threshold: float = 0.5
     frame_threshold: float = 0.3
     chunk_duration_sec: int = 90
     skip_separation: bool = False
+    transcription_backend: str = "auto"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -224,6 +226,10 @@ class PipelineSettings:
             stems = list(PITCHED_STEMS)
         raw_key = data.get("key_override")
         key_override = str(raw_key).strip() if raw_key is not None and str(raw_key).strip() else None
+        raw_ts = data.get("time_signature_override")
+        time_signature_override = (
+            str(raw_ts).strip() if raw_ts is not None and str(raw_ts).strip() else None
+        )
         raw_preset = data.get("preset")
         preset = str(raw_preset).strip() if raw_preset is not None and str(raw_preset).strip() else None
         return cls(
@@ -233,11 +239,13 @@ class PipelineSettings:
             min_duration_ms=float(data.get("min_duration_ms", DEFAULT_MIN_DURATION_MS)),
             split_point_midi=int(data.get("split_point_midi", DEFAULT_SPLIT_POINT_MIDI)),
             key_override=key_override,
+            time_signature_override=time_signature_override,
             preset=preset,
             onset_threshold=float(data.get("onset_threshold", 0.5)),
             frame_threshold=float(data.get("frame_threshold", 0.3)),
             chunk_duration_sec=int(data.get("chunk_duration_sec", 90)),
             skip_separation=skip_separation,
+            transcription_backend=str(data.get("transcription_backend", "auto")).strip() or "auto",
         )
 
 

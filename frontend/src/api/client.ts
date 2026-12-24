@@ -19,6 +19,7 @@ export interface JobSettings {
   min_duration_ms: number;
   split_point_midi: number;
   key_override?: string | null;
+  time_signature_override?: string | null;
   preset?: string | null;
   skip_separation?: boolean;
 }
@@ -78,6 +79,7 @@ export interface ReprocessParams {
   split_point_midi: number;
   stems?: PitchedStem[];
   key_override?: string | null;
+  time_signature_override?: string | null;
 }
 
 export interface Capabilities {

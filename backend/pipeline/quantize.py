@@ -344,7 +344,10 @@ def _merge_attack_split_fragments(
             gap = nxt.start_sec - current.end_sec
             cur_ms = (current.end_sec - current.start_sec) * 1000.0
             nxt_ms = (nxt.end_sec - nxt.start_sec) * 1000.0
-            if gap <= 0.0 or (gap <= max_gap_sec and min(cur_ms, nxt_ms) <= max_fragment_ms):
+            # Only merge overlapping or micro-gapped same-pitch fragments when at least one
+            # piece is a short attack-split artifact (<= max_fragment_ms). Back-to-back
+            # repeated notes under sustain pedal (e.g. waltz quarter chords) stay distinct.
+            if (gap <= 0.0 or gap <= max_gap_sec) and min(cur_ms, nxt_ms) <= max_fragment_ms:
                 current = NoteEvent(
                     pitch_midi=pitch_midi,
                     start_sec=current.start_sec,
@@ -500,6 +503,7 @@ def _quantize_stem_to_part(
     quantize_grid: str,
     min_velocity: float,
     min_duration_ms: float,
+    beat_phase_shift: int = 0,
 ):
     """Warp filtered NoteEvents into beats and quantize on a beat-local consistent grid.
 
@@ -536,10 +540,10 @@ def _quantize_stem_to_part(
         if ev.pitch_midi >= 36 and ev.amplitude >= max(min_velocity, 0.45)
     ]
     allow_pickup = len(pickup_cluster) >= 2
-    pickup_shift_beats = 0.0
+    pickup_shift_beats = float(max(0, beat_phase_shift))
     if allow_pickup:
         earliest = min(time_to_beat(ev.start_sec, beat_grid.beats_sec) for ev in pickup_cluster)
-        pickup_shift_beats = max(0.0, math.ceil(-earliest))
+        pickup_shift_beats = max(pickup_shift_beats, math.ceil(-earliest))
 
     warped: list[tuple[float, float, int, int]] = []
     onsets_by_beat: dict[int, list[float]] = {}
@@ -568,18 +572,44 @@ def _quantize_stem_to_part(
     if not warped:
         return part
 
-    # Second pass: select one divisor per beat (binary vs triplet) for clean rhythms.
-    beat_divisor: dict[int, int] = {
-        b_idx: _choose_beat_divisor(locs, divisors)
-        for b_idx, locs in onsets_by_beat.items()
-    }
-    fallback_div = divisors[0]
+    # Second pass: per-measure MDL grid gating (only unlock 1/16 in measures with >= 2 genuine
+    # odd-16th onsets) + per-beat binary-vs-triplet selection.
+    bar_len_q = _bar_len_from_time_signature(beat_grid.time_signature)
+    measure_has_sixteenths: dict[int, bool] = {}
+    if 4 in divisors and bar_len_q > 0:
+        odd16_by_measure: dict[int, list[float]] = {}
+        for start_b, _end_b, _pitch, vel in warped:
+            if (vel / 127.0) < max(min_velocity, 0.30):
+                continue
+            m_idx = int(math.floor(start_b / bar_len_q))
+            frac = start_b - math.floor(start_b)
+            if (0.15 <= frac <= 0.35) or (0.65 <= frac <= 0.85):
+                # Store rounded onset position so simultaneous chord notes count once.
+                bucket = round(start_b * 4.0) / 4.0
+                odd16_by_measure.setdefault(m_idx, [])
+                if all(abs(bucket - prev) > 0.1 for prev in odd16_by_measure[m_idx]):
+                    odd16_by_measure[m_idx].append(bucket)
+        for m_idx, buckets in odd16_by_measure.items():
+            measure_has_sixteenths[m_idx] = len(buckets) >= 2
+
+    beat_divisor: dict[int, int] = {}
+    for b_idx, locs in onsets_by_beat.items():
+        if 4 in divisors and bar_len_q > 0:
+            m_idx = int(math.floor(b_idx / bar_len_q))
+            if measure_has_sixteenths.get(m_idx, False):
+                local_divs = divisors
+            else:
+                local_divs = tuple(2 if d == 4 else d for d in divisors)
+        else:
+            local_divs = divisors
+        beat_divisor[b_idx] = _choose_beat_divisor(locs, local_divs)
+    fallback_div = 2 if (4 in divisors and not any(measure_has_sixteenths.values())) else divisors[0]
 
     # Third pass: snap starts and ends coherently without mixing triplet and binary grids.
     dedup: dict[tuple[Fraction, int], tuple[Fraction, int]] = {}
     for start_b, end_b, pitch_midi, velocity in warped:
         s_beat = int(math.floor(start_b))
-        s_div = beat_divisor.get(s_beat, fallback_div)
+        s_div = beat_divisor.get(s_beat, 2 if (4 in divisors and not measure_has_sixteenths.get(int(math.floor(s_beat / bar_len_q)), False)) else fallback_div)
         q_start = _quantize_beat_value(start_b, s_div)
         if q_start < 0:
             q_start = Fraction(0)
@@ -596,15 +626,17 @@ def _quantize_stem_to_part(
                     q_end = q_start + Fraction(1, 3)
         else:
             raw_dur_b = end_b - float(q_start)
-            e_div = beat_divisor.get(e_beat, fallback_div)
+            e_m_idx = int(math.floor(e_beat / bar_len_q)) if bar_len_q > 0 else 0
+            e_default_div = 4 if (4 in divisors and measure_has_sixteenths.get(e_m_idx, False)) else min(2, fallback_div)
+            e_div = beat_divisor.get(e_beat, e_default_div)
             if e_div == 3 and e_beat > int(math.floor(float(q_start))):
                 # Avoid a binary-start -> triplet-end mixed duration (e.g. 7/12 or 5/12).
                 q_end = Fraction(int(round(end_b)), 1)
-            elif raw_dur_b >= 0.85 and q_start.denominator in (1, 2):
-                # Snap noisy sustained-note releases to half-beats (avoids 3.75q = 3+0.75 ties).
+            elif raw_dur_b >= 0.75 and q_start.denominator in (1, 2):
+                # Snap noisy sustained-note releases to half-beats (avoids dotted-8th + 16th clutter).
                 q_end = _quantize_beat_value(end_b, 2)
             elif e_div == 3:
-                q_end = _quantize_beat_value(end_b, fallback_div)
+                q_end = _quantize_beat_value(end_b, e_default_div)
             else:
                 q_end = _quantize_beat_value(end_b, e_div)
 
@@ -632,7 +664,6 @@ def _quantize_stem_to_part(
         }
         for (off, pitch_midi), (ql, velocity) in sorted(dedup.items())
     ]
-    bar_len_q = _bar_len_from_time_signature(beat_grid.time_signature)
     beat_events = absorb_barline_anticipations(beat_events, bar_len_q=bar_len_q)
 
     final_dedup: dict[tuple[Fraction, int], tuple[Fraction, int]] = {}
@@ -703,6 +734,7 @@ def quantize_events_to_parts(
     quantize_grid: str = DEFAULT_QUANTIZE_GRID,
     min_velocity: float = DEFAULT_MIN_VELOCITY,
     min_duration_ms: float = DEFAULT_MIN_DURATION_MS,
+    beat_phase_shift: int = 0,
 ) -> dict[str, object]:
     """Warp and quantize cached `raw_events` against `beat_grid` into music21 Parts."""
     parts: dict[str, object] = {}
@@ -715,5 +747,6 @@ def quantize_events_to_parts(
             quantize_grid=quantize_grid,
             min_velocity=min_velocity,
             min_duration_ms=min_duration_ms,
+            beat_phase_shift=beat_phase_shift,
         )
     return parts

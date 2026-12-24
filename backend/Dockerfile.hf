@@ -1,0 +1,55 @@
+FROM python:3.11-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    QT_QPA_PLATFORM=offscreen
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ffmpeg \
+    libsndfile1 \
+    xvfb \
+    musescore3 \
+    git \
+    curl \
+    libgl1 \
+    libglib2.0-0 \
+    && ln -sf /usr/bin/musescore3 /usr/local/bin/mscore || true \
+    && rm -rf /var/lib/apt/lists/*
+
+# Hugging Face Spaces runs containers as uid 1000
+RUN useradd -m -u 1000 user \
+    && mkdir -p /app /tmp/artifacts /tmp/numba /tmp/torch /tmp/hf \
+    && chown -R user:user /app /tmp/artifacts /tmp/numba /tmp/torch /tmp/hf
+
+WORKDIR /app
+
+# Install CPU-only PyTorch wheels first; do NOT install TensorFlow (basic-pitch uses onnxruntime).
+COPY --chown=user:user pyproject.toml ./
+RUN python -m pip install --upgrade pip setuptools wheel \
+    && python -m pip install torch torchaudio --index-url https://download.pytorch.org/whl/cpu \
+    && python -m pip install onnxruntime \
+    && python -m pip install ".[mongo]" \
+    && python -m pip install audio-separator basic-pitch \
+    && python -m pip install "beat-this @ https://github.com/CPJKU/beat_this/archive/main.zip"
+
+COPY --chown=user:user app ./app
+COPY --chown=user:user pipeline ./pipeline
+COPY --chown=user:user eval ./eval
+
+USER user
+
+ENV TASK_BACKEND=local \
+    STORAGE_BACKEND=mongo \
+    MONGO_DB=song_to_notes \
+    ARTIFACTS_DIR=/tmp/artifacts \
+    DATABASE_URL=sqlite:////tmp/song_to_notes.db \
+    CORS_ORIGINS=https://ouihui.github.io,http://localhost:5173 \
+    NUMBA_CACHE_DIR=/tmp/numba \
+    TORCH_HOME=/tmp/torch \
+    HF_HOME=/tmp/hf \
+    HOME=/home/user
+
+EXPOSE 7860
+
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "7860"]

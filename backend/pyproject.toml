@@ -39,9 +39,15 @@ postgres = [
 mongo = [
     "pymongo>=4.6.0",
 ]
+piano = [
+    "transkun>=2.0.0",
+    "piano-transcription-inference>=0.0.6",
+    "pretty_midi>=0.2.10",
+]
 dev = [
     "pytest>=8.0.0",
     "httpx>=0.27.0",
+    "mir-eval>=0.7",
 ]
 
 [tool.setuptools.packages.find]

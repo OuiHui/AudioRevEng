@@ -55,6 +55,8 @@ const MINOR_KEYS = [
   'Eb minor', 'Bb minor', 'F minor', 'C minor', 'G minor', 'D minor',
 ];
 
+const TIME_SIGNATURES = ['2/4', '3/4', '4/4', '5/4', '6/8', '7/4'];
+
 const STEM_LABELS: { id: PitchedStem; label: string }[] = [
   { id: 'vocals', label: 'Vocals' },
   { id: 'other', label: 'Other' },
@@ -78,6 +80,9 @@ export const FilterPanel: React.FC<FilterPanelProps> = ({
     Math.min(72, Math.max(48, job.settings.split_point_midi ?? 60))
   );
   const [keyOverride, setKeyOverride] = useState<string>(job.settings.key_override || '');
+  const [timeSignatureOverride, setTimeSignatureOverride] = useState<string>(
+    job.settings.time_signature_override || ''
+  );
   const [stems, setStems] = useState<PitchedStem[]>(
     job.settings.stems?.length ? job.settings.stems : ['vocals', 'bass', 'other']
   );
@@ -90,6 +95,7 @@ export const FilterPanel: React.FC<FilterPanelProps> = ({
     setMinDurationMs(Math.min(150, Math.max(30, job.settings.min_duration_ms ?? 50)));
     setSplitMidi(Math.min(72, Math.max(48, job.settings.split_point_midi ?? 60)));
     setKeyOverride(job.settings.key_override || '');
+    setTimeSignatureOverride(job.settings.time_signature_override || '');
     setStems(job.settings.stems?.length ? job.settings.stems : ['vocals', 'bass', 'other']);
   }, [job.id, job.settings]);
 
@@ -122,6 +128,7 @@ export const FilterPanel: React.FC<FilterPanelProps> = ({
       split_point_midi: splitMidi,
       stems,
       key_override: keyOverride || null,
+      time_signature_override: timeSignatureOverride || null,
     });
   };
 
@@ -182,45 +189,69 @@ export const FilterPanel: React.FC<FilterPanelProps> = ({
         </div>
       </div>
 
-      {/* Key Signature Override */}
-      <div className="space-y-1.5">
-        <label
-          htmlFor="key-override-select"
-          className="block font-mono text-[11px] uppercase tracking-[0.16em] text-studio-muted"
-        >
-          Key Signature
-        </label>
-        <select
-          id="key-override-select"
-          value={keyOverride}
-          onChange={(e) => setKeyOverride(e.target.value)}
-          className="w-full rounded-xl border border-studio-border bg-studio-bg px-3 py-2 text-xs text-studio-text outline-none transition focus:border-amber-accent/70"
-        >
-          <option value="">Auto ({autoKeyLabel})</option>
-          {suggestedKeys.length > 0 && (
-            <optgroup label="Suggested">
-              {suggestedKeys.map((k) => (
-                <option key={`sug-${k}`} value={k}>
+      {/* Key & Time Signature Overrides */}
+      <div className="grid grid-cols-2 gap-2">
+        <div className="space-y-1.5">
+          <label
+            htmlFor="key-override-select"
+            className="block font-mono text-[11px] uppercase tracking-[0.16em] text-studio-muted"
+          >
+            Key
+          </label>
+          <select
+            id="key-override-select"
+            value={keyOverride}
+            onChange={(e) => setKeyOverride(e.target.value)}
+            className="w-full rounded-xl border border-studio-border bg-studio-bg px-2.5 py-2 text-xs text-studio-text outline-none transition focus:border-amber-accent/70"
+          >
+            <option value="">Auto ({autoKeyLabel})</option>
+            {suggestedKeys.length > 0 && (
+              <optgroup label="Suggested">
+                {suggestedKeys.map((k) => (
+                  <option key={`sug-${k}`} value={k}>
+                    {k}
+                  </option>
+                ))}
+              </optgroup>
+            )}
+            <optgroup label="Major Keys">
+              {MAJOR_KEYS.map((k) => (
+                <option key={k} value={k}>
                   {k}
                 </option>
               ))}
             </optgroup>
-          )}
-          <optgroup label="Major Keys">
-            {MAJOR_KEYS.map((k) => (
-              <option key={k} value={k}>
-                {k}
+            <optgroup label="Minor Keys">
+              {MINOR_KEYS.map((k) => (
+                <option key={k} value={k}>
+                  {k}
+                </option>
+              ))}
+            </optgroup>
+          </select>
+        </div>
+
+        <div className="space-y-1.5">
+          <label
+            htmlFor="time-sig-override-select"
+            className="block font-mono text-[11px] uppercase tracking-[0.16em] text-studio-muted"
+          >
+            Meter
+          </label>
+          <select
+            id="time-sig-override-select"
+            value={timeSignatureOverride}
+            onChange={(e) => setTimeSignatureOverride(e.target.value)}
+            className="w-full rounded-xl border border-studio-border bg-studio-bg px-2.5 py-2 text-xs text-studio-text outline-none transition focus:border-amber-accent/70"
+          >
+            <option value="">Auto ({job.time_signature || 'detect'})</option>
+            {TIME_SIGNATURES.map((ts) => (
+              <option key={ts} value={ts}>
+                {ts}
               </option>
             ))}
-          </optgroup>
-          <optgroup label="Minor Keys">
-            {MINOR_KEYS.map((k) => (
-              <option key={k} value={k}>
-                {k}
-              </option>
-            ))}
-          </optgroup>
-        </select>
+          </select>
+        </div>
       </div>
 
       {/* Rhythm Grid */}

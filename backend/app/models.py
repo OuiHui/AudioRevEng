@@ -61,6 +61,7 @@ class JobSettingsSchema(BaseModel):
     min_duration_ms: float = Field(default=60.0, ge=20.0, le=300.0)
     split_point_midi: int = Field(default=60, ge=36, le=84)
     key_override: str | None = None
+    time_signature_override: str | None = None
     preset: str | None = None
     skip_separation: bool = False
 
@@ -72,10 +73,11 @@ class ReprocessRequest(BaseModel):
     split_point_midi: int = Field(default=60, ge=48, le=72)
     stems: list[Literal["vocals", "bass", "other"]] | None = None
     key_override: str | None = None
+    time_signature_override: str | None = None
 
-    @field_validator("key_override")
+    @field_validator("key_override", "time_signature_override")
     @classmethod
-    def _normalize_key_override(cls, value: str | None) -> str | None:
+    def _normalize_optional_override(cls, value: str | None) -> str | None:
         if value is None:
             return None
         cleaned = value.strip()

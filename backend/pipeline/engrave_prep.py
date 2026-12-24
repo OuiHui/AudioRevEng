@@ -10,6 +10,7 @@ from fractions import Fraction
 from pathlib import Path
 
 from .common import DEFAULT_SPLIT_POINT_MIDI, BeatGrid, SyncMap, SyncPoint
+from .hands import assign_piano_hands
 from .quantize import beat_to_time
 
 logger = logging.getLogger(__name__)
@@ -121,12 +122,11 @@ def split_grand_staff(
     hysteresis_semitones: int = 4,
     max_chord_span: int = 12,
 ):
-    """Split `other` into Treble and Bass PartStaff objects with chord-cohesion hysteresis.
+    """Split `other` into Treble and Bass PartStaff objects using Viterbi DP hand assignment.
 
-    Notes strictly beyond `split_point_midi ± hysteresis_semitones` go directly to their
-    natural hand. Boundary notes (e.g. B3=59 or A3=57 inside a right-hand accompaniment
-    chord `[B3, D4, F#4]` or `[A3, C#4, F#4]` over a sustained bass pedal) stay unified
-    with their cohesive chord (`span <= max_chord_span`) instead of slicing across staves.
+    Minimizes hand span, sudden jumps, crossings, and unnecessary waking of a silent
+    treble staff while routing wide upper accompaniment chords over sustained bass pedals
+    cleanly to the right hand.
     """
     from music21 import note, stream  # type: ignore
 
@@ -141,75 +141,27 @@ def split_grand_staff(
         for pitch_midi in pitches:
             raw_notes.append((off, dur, pitch_midi, vel))
 
-    by_offset: dict[Fraction, list[tuple[Fraction, int, int]]] = {}
-    for off, dur, pitch_midi, vel in raw_notes:
-        by_offset.setdefault(off, []).append((dur, pitch_midi, vel))
+    assignments = assign_piano_hands(
+        note_events=raw_notes,
+        split_point_midi=split_point_midi,
+        chord_cohesion=chord_cohesion,
+        hysteresis_semitones=hysteresis_semitones,
+        max_chord_span=max_chord_span,
+    )
 
     treble = stream.PartStaff(id="other_treble")
     treble.partName = "Other"
     bass = stream.PartStaff(id="other_bass")
     bass.partName = "Other"
 
-    # Track the furthest end offset of firmly-LH sustained notes (< split - hysteresis).
-    lh_sustain_end = Fraction(0)
-    low_edge = split_point_midi - hysteresis_semitones
-    high_edge = split_point_midi + hysteresis_semitones
-
-    for off in sorted(by_offset.keys()):
-        items = by_offset[off]
-        lh_bass_active = lh_sustain_end > off
-
-        assignments: dict[int, bool] = {}  # pitch_midi -> True for treble, False for bass
-        all_pitches = sorted({p for _d, p, _v in items})
-        boundary = [p for p in all_pitches if low_edge <= p <= high_edge]
-
-        for p in all_pitches:
-            assignments[p] = p >= split_point_midi
-
-        if chord_cohesion and boundary and len(all_pitches) >= 2:
-            # Build the tightest cohesive chord containing the boundary pitches without
-            # dragging in distant bass pedals or high melody lines.
-            cohort = list(boundary)
-            for p in sorted(all_pitches):
-                if p in cohort:
-                    continue
-                if p < low_edge:
-                    continue  # Never drag genuine bass notes (< low_edge) upward.
-                new_span = max(cohort + [p]) - min(cohort + [p])
-                if new_span <= max_chord_span:
-                    cohort.append(p)
-
-            if len(cohort) >= 2 and (max(cohort) - min(cohort)) <= max_chord_span:
-                cohort_sorted = sorted(cohort)
-                mid = len(cohort_sorted) // 2
-                if len(cohort_sorted) % 2 == 1:
-                    median_pitch = float(cohort_sorted[mid])
-                else:
-                    median_pitch = 0.5 * (cohort_sorted[mid - 1] + cohort_sorted[mid])
-
-                # Keep cohesive boundary chord together on its median hand, or move to RH
-                # if a sustained LH bass pedal is already ringing underneath.
-                if lh_bass_active and max(cohort_sorted) >= split_point_midi:
-                    send_treble = True
-                elif median_pitch >= split_point_midi:
-                    send_treble = True
-                else:
-                    send_treble = False
-                for p in boundary:
-                    assignments[p] = send_treble
-
-        for dur, pitch_midi, vel in items:
-            n = note.Note(pitch_midi)
-            n.quarterLength = dur
-            n.volume.velocity = vel
-            if assignments[pitch_midi]:
-                treble.insert(off, n)
-            else:
-                bass.insert(off, n)
-                if pitch_midi < low_edge:
-                    end_off = off + dur
-                    if end_off > lh_sustain_end:
-                        lh_sustain_end = end_off
+    for off, dur, pitch_midi, vel in raw_notes:
+        n = note.Note(pitch_midi)
+        n.quarterLength = dur
+        n.volume.velocity = vel
+        if assignments.get((off, pitch_midi), pitch_midi >= split_point_midi):
+            treble.insert(off, n)
+        else:
+            bass.insert(off, n)
 
     treble = _collapse_same_offset_chords_as_partstaff(treble)
     bass = _collapse_same_offset_chords_as_partstaff(bass)
@@ -510,6 +462,59 @@ def _collapse_measure_chords(
     return events
 
 
+def _trim_pedal_overlaps(
+    events: list[dict],
+    bar_ql: Fraction,
+    max_overhang_q: Fraction = Fraction(1, 2),
+) -> list[dict]:
+    """Clean sustain-pedal overlaps so waltz/arpeggio bars avoid 2-voice rest clutter.
+
+    - Trims short sustain tails (`<= 0.5q`) bleeding into a later chord onset.
+    - Trims same-pitch overlaps when a note is re-struck inside the same measure.
+    - Snaps near-full-bar beat-1 bass pedals cleanly to `bar_ql` when an upper voice
+      enters on or after beat 2, avoiding 8th/16th rest & tie fragments.
+    """
+    if len(events) < 2:
+        return events
+
+    trimmed = [dict(ev) for ev in events]
+    trimmed.sort(key=lambda ev: (ev["start"], -(ev["end"] - ev["start"]), -max(ev["pitches"])))
+
+    for i in range(len(trimmed)):
+        a = trimmed[i]
+        a_tie = a["tie"]
+        # Do not cut notes that tie outward into the next measure.
+        can_trim_end = a_tie in (None, "stop")
+        a_pitches = set(a["pitches"])
+
+        for j in range(i + 1, len(trimmed)):
+            b = trimmed[j]
+            if b["start"] <= a["start"]:
+                continue
+            if b["start"] >= a["end"]:
+                break
+
+            overlap = a["end"] - b["start"]
+            same_pitch = bool(a_pitches & set(b["pitches"]))
+
+            # Case 1: Short pedal tail overhang or same-pitch re-strike -> trim cleanly.
+            if can_trim_end and (overlap <= max_overhang_q or same_pitch):
+                if b["start"] > a["start"]:
+                    a["end"] = b["start"]
+                    break
+            # Case 2: Genuine full-bar beat-1 pedal under beat>=2 chords -> snap cleanly to bar_ql.
+            elif (
+                a_tie is None
+                and a["start"] == 0
+                and a["end"] >= bar_ql - Fraction(1, 2)
+                and b["start"] >= Fraction(1, 1)
+                and max(a["pitches"]) < min(b["pitches"])
+            ):
+                a["end"] = bar_ql
+
+    return [ev for ev in trimmed if ev["end"] > ev["start"]]
+
+
 def _pack_measure_voices(
     events: list[dict],
     bar_ql: Fraction,
@@ -724,6 +729,7 @@ def _format_part(
                 m.insert(0.0, tempo.MetronomeMark(number=int(round(float(bpm)))))
 
         chord_events = _collapse_measure_chords(by_measure[m_idx], bar_ql)
+        chord_events = _trim_pedal_overlaps(chord_events, bar_ql)
         voices_data = _pack_measure_voices(chord_events, bar_ql, max_voices=_MAX_VOICES_PER_STAFF)
 
         if not voices_data:
@@ -830,6 +836,7 @@ def _format_part(
 def build_sync_map(
     beat_grid: BeatGrid,
     total_measures: int,
+    beat_phase_shift: int = 0,
 ) -> SyncMap:
     """Create sync_map.json mapping `{measure, beat}` -> `audio_time_sec` using `beat_grid`."""
     from music21 import meter  # type: ignore
@@ -839,9 +846,10 @@ def build_sync_map(
     # Emit one sync point per quarter-note beat inside each measure (e.g. 1..4 for 4/4, 1..3 for 3/4).
     beats_per_measure = max(1, int(round(bar_ql)))
     points: list[SyncPoint] = []
+    shift = float(max(0, beat_phase_shift))
     for m_idx in range(total_measures):
         for b_idx in range(beats_per_measure):
-            global_beat = m_idx * bar_ql + b_idx
+            global_beat = m_idx * bar_ql + b_idx - shift
             t_sec = beat_to_time(global_beat, beat_grid.beats_sec)
             points.append(
                 SyncPoint(
@@ -864,6 +872,7 @@ def prepare_score_and_sync_map(
     split_point_midi: int = DEFAULT_SPLIT_POINT_MIDI,
     title: str = "Song-to-Notes Transcription",
     key_override: str | None = None,
+    beat_phase_shift: int = 0,
 ) -> EngravePrepResult:
     """Execute Stage 4: build structured MusicXML score and sync_map.json."""
     from music21 import clef, instrument, layout, metadata, meter, stream  # type: ignore
@@ -998,7 +1007,11 @@ def prepare_score_and_sync_map(
         len(list(p.getElementsByClass(stream.Measure)))
         for p in formatted_parts
     )
-    sync_map = build_sync_map(beat_grid=beat_grid, total_measures=total_measures)
+    sync_map = build_sync_map(
+        beat_grid=beat_grid,
+        total_measures=total_measures,
+        beat_phase_shift=beat_phase_shift,
+    )
     sync_map_path = sync_map.save(out_dir / "sync_map.json")
 
     return EngravePrepResult(
